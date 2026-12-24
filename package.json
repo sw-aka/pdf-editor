@@ -1,0 +1,46 @@
+{
+  "name": "pdf-editor",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Reorder, sign and combine PDFs in the browser, without uploading them.",
+  "license": "AGPL-3.0-only",
+  "homepage": "https://pdf.alldeploy.com/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sw-aka/pdf-editor.git"
+  },
+  "engines": {
+    "node": ">=20.9"
+  },
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "vendor:pdfjs": "node scripts/vendor-pdfjs.mjs",
+    "notices": "node scripts/generate-notices.mjs"
+  },
+  "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
+    "@capacitor/core": "^8.4.1",
+    "@capacitor/filesystem": "^8.1.2",
+    "@capacitor/share": "^8.0.1",
+    "@dnd-kit/core": "^6.3.1",
+    "@dnd-kit/sortable": "^10.0.0",
+    "@dnd-kit/utilities": "^3.2.2",
+    "html2canvas": "^1.4.1",
+    "mammoth": "^1.13.1",
+    "next": "16.5.3",
+    "pdfjs-dist": "^6.5.438",
+    "react": "19.2.4",
+    "react-dom": "19.2.4"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "babel-plugin-react-compiler": "^1.0.0",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}
