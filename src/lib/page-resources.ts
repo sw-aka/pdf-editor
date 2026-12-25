@@ -17,6 +17,7 @@ import type {
   PDFPageLeaf,
   PDFStream,
 } from "@cantoo/pdf-lib";
+import { stripJpegMetadata } from "./jpeg";
 
 type PdfLib = typeof import("@cantoo/pdf-lib");
 
@@ -80,6 +81,47 @@ function rawNamesIn(bytes: Uint8Array): Set<string> {
 
 /** White space and delimiters. */
 const ENDS_NAME = new Set([..."\0\t\n\f\r ()<>[]{}/%"].map((c) => c.charCodeAt(0)));
+
+/** Pages often share pictures, so each one is cleaned only once. */
+const cleanedPictures = new WeakSet<PDFStream>();
+
+/**
+ * Many programs put photos into a PDF as they are, with the place they were
+ * taken. No viewer uses that, not even the orientation. A photo packed a
+ * second time is stored as a plain JPEG. Damaged ones stay as they are.
+ */
+function dropPhotoMetadata(lib: PdfLib, stream: PDFStream) {
+  if (!(stream instanceof lib.PDFRawStream) || cleanedPictures.has(stream)) return;
+  cleanedPictures.add(stream);
+  const { PDFArray, PDFName } = lib;
+  const listOf = (name: string) => {
+    const value = stream.dict.lookup(PDFName.of(name));
+    if (!(value instanceof PDFArray)) return value ? [value] : [];
+    return value.asArray().map((_, i) => value.lookup(i));
+  };
+  const filters = listOf("Filter");
+  const jpeg = filters.length - 1;
+  if (filters[jpeg] !== PDFName.of("DCTDecode")) return;
+  let bytes = stream.contents;
+  if (jpeg > 0) {
+    if (usesPredictor(lib, stream)) return;
+    const outer = lib.PDFRawStream.of(stream.dict.clone(), bytes);
+    outer.dict.set(PDFName.of("Filter"), stream.dict.context.obj(filters.slice(0, jpeg) as never));
+    try {
+      bytes = lib.decodePDFRawStream(outer).decode();
+    } catch {
+      return;
+    }
+  }
+  const cleaned = stripJpegMetadata(bytes);
+  if (!cleaned) return;
+  stream.updateContents(cleaned);
+  if (jpeg === 0) return;
+  const parms = listOf("DecodeParms")[jpeg];
+  stream.dict.set(PDFName.of("Filter"), PDFName.of("DCTDecode"));
+  if (parms instanceof lib.PDFDict) stream.dict.set(PDFName.of("DecodeParms"), parms);
+  else stream.dict.delete(PDFName.of("DecodeParms"));
+}
 
 /** Remove everything from `page` that is not needed to draw it. */
 export function keepOnlyWhatIsDrawn(lib: PdfLib, page: PDFPageLeaf) {
@@ -259,6 +301,7 @@ export function keepOnlyWhatIsDrawn(lib: PdfLib, page: PDFPageLeaf) {
     if (seen.has(item)) continue;
     seen.add(item);
     reduceOwnResources(item);
+    if (item instanceof PDFStream) dropPhotoMetadata(lib, item);
     const container = item instanceof PDFStream ? item.dict : item;
     if (container instanceof PDFDict) {
       for (const list of [...LISTS, "ColorSpace", "CharProcs"]) {

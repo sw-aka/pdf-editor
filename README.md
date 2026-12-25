@@ -78,7 +78,7 @@ Good to know:
 
 - Your documents are read, changed and saved inside your browser. The app has no server that receives them, no analytics and no third-party scripts.
 - The site tells your browser to refuse connections to any other server (a [Content Security Policy](next.config.ts)), as a second safeguard if a file or a bug ever tried to load or send something.
-- Location and camera details in JPEG photos are removed before they go into a PDF.
+- Location and camera details in JPEG photos you add are removed. In photos that are already inside a PDF they are removed too, with rare exceptions such as damaged pictures and JPEG 2000.
 - A signature you choose to save, and the offline mode setting, are kept in your browser's storage on your device. Clearing the site's data in your browser removes them.
 - Like any website, the server that delivers the page can see that your browser requested it, including your IP address.
 

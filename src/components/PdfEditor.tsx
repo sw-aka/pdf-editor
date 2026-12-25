@@ -67,7 +67,12 @@ import { updateFormAppearances } from "@/lib/flatten-pdf";
 import { userMessage } from "@/lib/app-files";
 import { embeddableImageType } from "@/lib/image-type";
 import { markLayers, restoreLayers } from "@/lib/pdf-layers";
-import { removePdfPassword, savePdfWithPassword } from "@/lib/pdf-password";
+import {
+  passwordProblem,
+  removePdfPassword,
+  savePdfWithPassword,
+  tryPasswordForms,
+} from "@/lib/pdf-password";
 import { fontSupports } from "@/lib/pdf-text";
 import { readJpegExifOrientation, stripJpegMetadata } from "@/lib/jpeg";
 import { openPdf } from "@/lib/pdfjs";
@@ -428,12 +433,16 @@ async function loadPdfFile(
   targetWidth: number,
   password?: string
 ): Promise<{ source: PdfSource; pages: PageItem[] }> {
-  const arrayBuffer = await file.arrayBuffer();
-  const pristine = new Uint8Array(arrayBuffer.slice(0));
+  const pristine = new Uint8Array(await file.arrayBuffer());
 
   let doc;
   try {
-    doc = await openPdf(new Uint8Array(arrayBuffer), password);
+    // pdf.js takes over the bytes it is given, so each attempt gets a copy.
+    doc = await tryPasswordForms(
+      password ?? "",
+      (form) => openPdf(pristine.slice(), form),
+      (err) => isPdfjsPasswordException(err) !== null
+    );
   } catch (err) {
     const pw = isPdfjsPasswordException(err);
     if (pw) throw new PdfPasswordRequiredError(pw.incorrect);
@@ -1214,11 +1223,12 @@ export default function PdfEditor() {
    */
   const [fileName, setFileName] = useState("");
   /**
-   * Optional password. When non-empty, the exported PDF is encrypted with
-   * this value as both the user and owner password
-   * (see `src/lib/pdf-password.ts`).
+   * Optional password. When non-empty, the exported PDF is encrypted and
+   * opens with it, without restrictions (see `src/lib/pdf-password.ts`).
    */
   const [password, setPassword] = useState("");
+  /** Counts downloads stopped by the password; each opens its field. */
+  const [passwordRequests, setPasswordRequests] = useState(0);
   /**
    * When true, every exported page gets its 1-based number stamped
    * bottom-center (export-time only — thumbnails don't preview it).
@@ -2041,6 +2051,12 @@ export default function PdfEditor() {
   const handleDownload = async (exportPages?: PageItem[]) => {
     const pagesToExport = exportPages ?? pages;
     if (pagesToExport.length === 0) return;
+    const problem = passwordProblem(password);
+    if (problem) {
+      setError(problem);
+      setPasswordRequests((n) => n + 1);
+      return;
+    }
     setIsExporting(true);
     setError(null);
     try {
@@ -2792,7 +2808,12 @@ export default function PdfEditor() {
             fileName={fileName}
             onFileNameChange={setFileName}
             password={password}
-            onPasswordChange={setPassword}
+            onPasswordChange={(next) => {
+              setPassword(next);
+              // Don't leave the message of a stopped download behind.
+              setError((e) => (e && e === passwordProblem(password) ? null : e));
+            }}
+            passwordRequests={passwordRequests}
             addPageNumbers={addPageNumbers}
             onAddPageNumbersChange={setAddPageNumbers}
             onExtractText={handleExtractText}
@@ -3020,6 +3041,10 @@ function PdfPasswordPromptModal(props: {
               placeholder="Enter password"
               className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
               autoComplete="current-password"
+              // Once shown, some browsers send the text to a spell checker.
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
             />
             <button
               type="button"
@@ -3302,6 +3327,8 @@ function Toolbar(props: {
   onFileNameChange: (next: string) => void;
   password: string;
   onPasswordChange: (next: string) => void;
+  /** Opens the menu at the password field whenever it goes up. */
+  passwordRequests: number;
   addPageNumbers: boolean;
   onAddPageNumbersChange: (next: boolean) => void;
   onExtractText: () => void;
@@ -3370,6 +3397,7 @@ function Toolbar(props: {
             onFileNameChange={props.onFileNameChange}
             password={props.password}
             onPasswordChange={props.onPasswordChange}
+            passwordRequests={props.passwordRequests}
             addPageNumbers={props.addPageNumbers}
             onAddPageNumbersChange={props.onAddPageNumbersChange}
             onExtractText={props.onExtractText}
@@ -3623,7 +3651,7 @@ function useClampedMenuOffset(open: boolean) {
     leftPx != null
       ? { left: `${leftPx}px`, right: "auto" }
       : { visibility: "hidden" };
-  return { buttonRef, menuRef, style };
+  return { buttonRef, menuRef, style, isShown: leftPx != null };
 }
 
 function OptionsMenu(props: {
@@ -3636,6 +3664,8 @@ function OptionsMenu(props: {
   onFileNameChange: (next: string) => void;
   password: string;
   onPasswordChange: (next: string) => void;
+  /** Opens the menu at the password field whenever it goes up. */
+  passwordRequests: number;
   addPageNumbers: boolean;
   onAddPageNumbersChange: (next: boolean) => void;
   onExtractText: () => void;
@@ -3643,11 +3673,28 @@ function OptionsMenu(props: {
   const [open, setOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+  const problem = passwordProblem(props.password);
+
+  const [seenRequests, setSeenRequests] = useState(props.passwordRequests);
+  if (seenRequests !== props.passwordRequests) {
+    setSeenRequests(props.passwordRequests);
+    setOpen(true);
+  }
   const {
     buttonRef,
     menuRef,
     style: menuStyle,
+    isShown,
   } = useClampedMenuOffset(open);
+
+  const answeredRequests = useRef(props.passwordRequests);
+  useEffect(() => {
+    // The menu can only take the focus once it has been measured and shown.
+    if (!isShown || answeredRequests.current === props.passwordRequests) return;
+    answeredRequests.current = props.passwordRequests;
+    passwordRef.current?.focus();
+  }, [isShown, props.passwordRequests]);
 
   useEffect(() => {
     if (!open) return;
@@ -3725,33 +3772,50 @@ function OptionsMenu(props: {
               </span>
             </div>
           </label>
-          <label className="flex flex-col gap-1 text-xs">
-            <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
-              Password{" "}
-              <span className="text-neutral-400 dark:text-neutral-500 normal-case font-normal tracking-normal">
-                (optional)
+          <div className="flex flex-col gap-1">
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
+                Password{" "}
+                <span className="text-neutral-400 dark:text-neutral-500 normal-case font-normal tracking-normal">
+                  (optional)
+                </span>
               </span>
-            </span>
-            <div className="flex items-stretch h-8 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
-              <input
-                type={showPassword ? "text" : "password"}
-                value={props.password}
-                placeholder="Leave empty for no password"
-                onChange={(e) => props.onPasswordChange(e.target.value)}
-                className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
-                autoComplete="new-password"
-              />
-              <button
-                type="button"
-                onClick={() => setShowPassword((v) => !v)}
-                className="px-2 text-xs text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 border-l border-neutral-200 dark:border-neutral-700"
-                title={showPassword ? "Hide password" : "Show password"}
-                aria-label={showPassword ? "Hide password" : "Show password"}
-              >
-                {showPassword ? "Hide" : "Show"}
-              </button>
-            </div>
-          </label>
+              <div className="flex items-stretch h-8 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500 has-[[aria-invalid=true]]:border-red-500">
+                <input
+                  ref={passwordRef}
+                  type={showPassword ? "text" : "password"}
+                  value={props.password}
+                  placeholder="Leave empty for no password"
+                  onChange={(e) => props.onPasswordChange(e.target.value)}
+                  className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
+                  autoComplete="new-password"
+                  // Once shown, some browsers send the text to a spell checker.
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  aria-invalid={problem !== undefined}
+                  aria-describedby="export-password-problem"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="px-2 text-xs text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 border-l border-neutral-200 dark:border-neutral-700"
+                  title={showPassword ? "Hide password" : "Show password"}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                >
+                  {showPassword ? "Hide" : "Show"}
+                </button>
+              </div>
+            </label>
+            {/* Always there, so that screen readers announce what appears. */}
+            <p
+              id="export-password-problem"
+              role="status"
+              className="text-xs text-red-600 dark:text-red-400"
+            >
+              {problem}
+            </p>
+          </div>
           <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
             <input
               type="checkbox"

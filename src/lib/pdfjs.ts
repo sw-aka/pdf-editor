@@ -83,5 +83,13 @@ export async function openPdf(data: Uint8Array, password?: string) {
     cMapUrl: `${base}cmaps/`,
     cMapPacked: true,
   };
-  return pdfjs.getDocument(params).promise;
+  const task = pdfjs.getDocument(params);
+  try {
+    return await task.promise;
+  } catch (err) {
+    // Or its worker keeps running with a copy of the file, for example after
+    // every wrong password.
+    task.destroy().catch(() => {});
+    throw err;
+  }
 }
