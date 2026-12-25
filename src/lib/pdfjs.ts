@@ -55,6 +55,10 @@ export function loadPdfjs(): Promise<Pdfjs> {
       // exported shape as the root module.
       return mod as unknown as Pdfjs;
     });
+    // Let the next file try again after a lost connection.
+    pdfjsPromise.catch(() => {
+      pdfjsPromise = null;
+    });
   }
   return pdfjsPromise;
 }

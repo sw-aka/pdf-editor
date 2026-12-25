@@ -47,6 +47,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from "react";
 
+import { userMessage } from "@/lib/app-files";
 import {
   ANNOTATION_FONT_FAMILY,
   TEXT_LINE_HEIGHT,
@@ -815,9 +816,7 @@ export function PageAnnotationEditor({
       .catch((e: unknown) => {
         console.error("Failed to render page for editing", e);
         if (!cancelled) {
-          setLoadError(
-            e instanceof Error ? e.message : "Failed to render the page"
-          );
+          setLoadError(userMessage(e, "Failed to render the page"));
         }
       });
     return () => {

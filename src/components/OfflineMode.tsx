@@ -19,6 +19,7 @@
  */
 
 import { useEffect, useState } from "react";
+import { userMessage } from "@/lib/app-files";
 import {
   disableOfflineMode,
   enableOfflineMode,
@@ -63,9 +64,10 @@ export default function OfflineMode() {
       .catch((err: unknown) => {
         setStatus("off");
         setError(
-          err instanceof Error
-            ? err.message
-            : "Downloading the app failed — check your connection and try again."
+          userMessage(
+            err,
+            "Downloading the app failed. Check your connection and try again."
+          )
         );
       });
   };

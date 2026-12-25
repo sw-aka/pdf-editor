@@ -62,11 +62,12 @@ import {
 } from "@dnd-kit/sortable";
 import dynamic from "next/dynamic";
 
-import {
-  flattenPage,
-  updateFormAppearances,
-  visiblePageBox,
-} from "@/lib/flatten-pdf";
+import { embedSourcePages, type EmbeddedSourcePage } from "@/lib/embed-pages";
+import { updateFormAppearances } from "@/lib/flatten-pdf";
+import { userMessage } from "@/lib/app-files";
+import { embeddableImageType } from "@/lib/image-type";
+import { markLayers, restoreLayers } from "@/lib/pdf-layers";
+import { removePdfPassword, savePdfWithPassword } from "@/lib/pdf-password";
 import { fontSupports } from "@/lib/pdf-text";
 import { readJpegExifOrientation, stripJpegMetadata } from "@/lib/jpeg";
 import { openPdf } from "@/lib/pdfjs";
@@ -219,19 +220,6 @@ type Source = PdfSource | ImageSource | BlankSource;
 // ---------------------------------------------------------------------------
 
 const PDF_TYPES = new Set(["application/pdf"]);
-
-/** MIME types pdf-lib can embed directly with no re-encoding. */
-const NATIVE_EMBED_IMAGE_TYPES = new Set(["image/jpeg", "image/jpg", "image/png"]);
-
-/** Image formats that the browser can decode but pdf-lib cannot embed natively. */
-const RENCODE_IMAGE_TYPES = new Set([
-  "image/webp",
-  "image/gif",
-  "image/bmp",
-  "image/avif",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-]);
 
 /** .docx MIME + extension fallback — .doc (legacy) is NOT supported. */
 const DOCX_MIME =
@@ -459,13 +447,8 @@ async function loadPdfFile(
   // The rendered document is still a real PDF with text and vectors intact.
   let storedBytes: Uint8Array = pristine;
   if (password) {
-    const { PDFDocument } = await import("@cantoo/pdf-lib");
-    const decryptDoc = await PDFDocument.load(pristine, {
-      password,
-      ignoreEncryption: false,
-    });
-    const saved = await decryptDoc.save({ useObjectStreams: false });
-    storedBytes = new Uint8Array(saved);
+    const pdfLib = await import("@cantoo/pdf-lib");
+    storedBytes = await removePdfPassword(pdfLib, pristine, password);
   }
 
   const sourceId = genId("src-pdf");
@@ -530,14 +513,51 @@ async function loadPdfFile(
   return { source, pages };
 }
 
+/** Decode image bytes the way the browser shows them. */
+async function decodeImage(
+  bytes: Uint8Array,
+  type: string,
+  name: string
+): Promise<HTMLImageElement> {
+  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
+  try {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () =>
+        reject(new Error(`Could not decode ${name} as an image`));
+      img.src = url;
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/** The picture as a plain PNG that pdf-lib can always embed. */
+async function reencodeAsPng(img: HTMLImageElement): Promise<Uint8Array> {
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth || img.width;
+  canvas.height = img.naturalHeight || img.height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not create 2D canvas context");
+  ctx.drawImage(img, 0, 0);
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob(resolve, "image/png")
+  );
+  if (!blob) throw new Error("Could not convert the image to PNG");
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
 /**
  * Read an image file and return a source + single-page `PageItem`.
  *
  * Behavior:
  *  - PNG / JPEG → the original pixels are kept for lossless embedding (JPEG
  *    metadata is removed; pdf-lib never copies PNG metadata).
- *  - WEBP / GIF / BMP / AVIF → decoded via `<img>` + canvas and re-encoded
- *    to PNG, because pdf-lib only accepts PNG and JPEG.
+ *  - Anything else the browser can show (WEBP, GIF, BMP, AVIF) → decoded
+ *    via `<img>` + canvas and re-encoded to PNG, because pdf-lib only accepts
+ *    PNG and JPEG.
+ *  - The format is read from the content; file names are often wrong.
  *  - Thumbnail is always generated from the decoded image, not from the
  *    original bytes, so formats the browser can display but pdf-lib can't
  *    are still previewed correctly.
@@ -547,127 +567,89 @@ async function loadImageFile(
   targetWidth: number
 ): Promise<{ source: ImageSource; page: PageItem }> {
   const originalBytes = new Uint8Array(await file.arrayBuffer());
-  const type = (file.type || "").toLowerCase();
-  const lowerName = file.name.toLowerCase();
+  const img = await decodeImage(originalBytes, file.type, file.name);
 
-  const blob = new Blob([originalBytes as BlobPart], {
-    type: type || "application/octet-stream",
-  });
-  const blobUrl = URL.createObjectURL(blob);
+  const naturalW = img.naturalWidth || img.width;
+  const naturalH = img.naturalHeight || img.height;
+  if (naturalW === 0 || naturalH === 0) {
+    throw new Error(`Image ${file.name} has zero dimensions`);
+  }
 
-  try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () =>
-        reject(new Error(`Could not decode ${file.name} as an image`));
-      el.src = blobUrl;
-    });
+  const thumbnail = bakeImageThumbnailFromDecodedImage(img, targetWidth);
 
-    const naturalW = img.naturalWidth || img.width;
-    const naturalH = img.naturalHeight || img.height;
-    if (naturalW === 0 || naturalH === 0) {
-      throw new Error(`Image ${file.name} has zero dimensions`);
-    }
+  let embedBytes: Uint8Array;
+  let embedMime: "image/jpeg" | "image/png";
 
-    const thumbnail = bakeImageThumbnailFromDecodedImage(img, targetWidth);
-
-    let embedBytes: Uint8Array;
-    let embedMime: "image/jpeg" | "image/png";
-
-    const looksJpeg =
-      type === "image/jpeg" ||
-      type === "image/jpg" ||
-      lowerName.endsWith(".jpg") ||
-      lowerName.endsWith(".jpeg");
-    const looksPng = type === "image/png" || lowerName.endsWith(".png");
-
-    if (looksJpeg && NATIVE_EMBED_IMAGE_TYPES.has(type || "image/jpeg")) {
-      // Fast path: pdf-lib.embedJpg accepts the original pixels directly,
-      // minus the metadata: photos carry GPS position, camera serial and
-      // sometimes a whole second image, which would otherwise travel inside
-      // the exported PDF without the user knowing.
-      //
-      // Not possible when there's an EXIF orientation to honour. Phone
-      // photos frequently store landscape sensor data with an "Orientation"
-      // tag that asks the viewer to rotate on display, and `naturalWidth` /
-      // `naturalHeight` above already reflect that rotation. pdf-lib
-      // ignores EXIF entirely and sizes the image from the raw SOF marker,
-      // so handing it the original pixels while we compute the draw box
-      // from the rotated dimensions would stretch the image (see
-      // `readJpegExifOrientation`). For anything other than the no-op
-      // orientation 1, or a file we can't parse, we re-encode through a
-      // canvas, which bakes in the rotation and drops all metadata.
-      const stripped =
-        readJpegExifOrientation(originalBytes) === 1
-          ? stripJpegMetadata(originalBytes)
-          : null;
-      if (stripped) {
-        embedBytes = stripped;
-      } else {
-        const full = document.createElement("canvas");
-        full.width = naturalW;
-        full.height = naturalH;
-        const ctx = full.getContext("2d");
-        if (!ctx) throw new Error("Could not create 2D canvas context");
-        ctx.drawImage(img, 0, 0);
-        const blob = await new Promise<Blob | null>((resolve) =>
-          full.toBlob(resolve, "image/jpeg", 0.92)
-        );
-        if (!blob) throw new Error("Failed to re-encode oriented JPEG");
-        embedBytes = new Uint8Array(await blob.arrayBuffer());
-      }
-      embedMime = "image/jpeg";
-    } else if (looksPng) {
-      embedBytes = originalBytes;
-      embedMime = "image/png";
-    } else if (RENCODE_IMAGE_TYPES.has(type) || !type) {
+  const nativeType = embeddableImageType(originalBytes);
+  if (nativeType === "image/jpeg") {
+    // Fast path: pdf-lib.embedJpg accepts the original pixels directly,
+    // minus the metadata: photos carry GPS position, camera serial and
+    // sometimes a whole second image, which would otherwise travel inside
+    // the exported PDF without the user knowing.
+    //
+    // Not possible when there's an EXIF orientation to honour. Phone
+    // photos frequently store landscape sensor data with an "Orientation"
+    // tag that asks the viewer to rotate on display, and `naturalWidth` /
+    // `naturalHeight` above already reflect that rotation. pdf-lib
+    // ignores EXIF entirely and sizes the image from the raw SOF marker,
+    // so handing it the original pixels while we compute the draw box
+    // from the rotated dimensions would stretch the image (see
+    // `readJpegExifOrientation`). For anything other than the no-op
+    // orientation 1, or a file we can't parse, we re-encode through a
+    // canvas, which bakes in the rotation and drops all metadata.
+    const stripped =
+      readJpegExifOrientation(originalBytes) === 1
+        ? stripJpegMetadata(originalBytes)
+        : null;
+    if (stripped) {
+      embedBytes = stripped;
+    } else {
       const full = document.createElement("canvas");
       full.width = naturalW;
       full.height = naturalH;
       const ctx = full.getContext("2d");
       if (!ctx) throw new Error("Could not create 2D canvas context");
       ctx.drawImage(img, 0, 0);
-      const dataUrl = full.toDataURL("image/png");
-      const base64 = dataUrl.split(",", 2)[1] ?? "";
-      const binary = atob(base64);
-      embedBytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) {
-        embedBytes[i] = binary.charCodeAt(i);
-      }
-      embedMime = "image/png";
-    } else {
-      throw new Error(`Unsupported image type: ${type || "unknown"}`);
+      const blob = await new Promise<Blob | null>((resolve) =>
+        full.toBlob(resolve, "image/jpeg", 0.92)
+      );
+      if (!blob) throw new Error("Failed to re-encode oriented JPEG");
+      embedBytes = new Uint8Array(await blob.arrayBuffer());
     }
-
-    const sourceId = genId("src-img");
-    const source: ImageSource = {
-      id: sourceId,
-      kind: "image",
-      name: file.name,
-      embedBytes,
-      embedMime,
-      width: naturalW,
-      height: naturalH,
-    };
-    const page: PageItem = {
-      id: genId("page"),
-      sourceId,
-      sourcePageIndex: 0,
-      sourceLabel: file.name,
-      rotation: 0,
-      orientation: defaultOrientation(naturalW, naturalH),
-      baseThumbnail: thumbnail,
-      displayThumbnail: thumbnail,
-      width: naturalW,
-      height: naturalH,
-      margin: DEFAULT_MARGIN,
-      annotations: [],
-    };
-    return { source, page };
-  } finally {
-    URL.revokeObjectURL(blobUrl);
+    embedMime = "image/jpeg";
+  } else if (nativeType === "image/png") {
+    embedBytes = originalBytes;
+    embedMime = "image/png";
+  } else {
+    embedBytes = await reencodeAsPng(img);
+    embedMime = "image/png";
   }
+
+  const sourceId = genId("src-img");
+  const source: ImageSource = {
+    id: sourceId,
+    kind: "image",
+    name: file.name,
+    embedBytes,
+    embedMime,
+    width: naturalW,
+    height: naturalH,
+  };
+  const page: PageItem = {
+    id: genId("page"),
+    sourceId,
+    sourcePageIndex: 0,
+    sourceLabel: file.name,
+    rotation: 0,
+    orientation: defaultOrientation(naturalW, naturalH),
+    baseThumbnail: thumbnail,
+    displayThumbnail: thumbnail,
+    width: naturalW,
+    height: naturalH,
+    margin: DEFAULT_MARGIN,
+    annotations: [],
+  };
+  return { source, page };
 }
 
 /**
@@ -1233,8 +1215,8 @@ export default function PdfEditor() {
   const [fileName, setFileName] = useState("");
   /**
    * Optional password. When non-empty, the exported PDF is encrypted with
-   * this value as both the user and owner password using pdf-lib's
-   * encryption-capable fork (lazy-loaded only when actually needed).
+   * this value as both the user and owner password
+   * (see `src/lib/pdf-password.ts`).
    */
   const [password, setPassword] = useState("");
   /**
@@ -1275,6 +1257,13 @@ export default function PdfEditor() {
   useEffect(() => {
     pageSizeIdRef.current = pageSizeId;
   }, [pageSizeId]);
+
+  // Fetch what Download needs as soon as there is work to lose. A lost
+  // connection or a new version on the server can then no longer prevent it.
+  const hasWork = pages.length > 0;
+  useEffect(() => {
+    if (hasWork) import("@cantoo/pdf-lib").catch(() => {});
+  }, [hasWork]);
 
   /** Cancels stale thumbnail re-renders when the user changes zoom quickly. */
   const thumbnailRebuildGen = useRef(0);
@@ -1478,9 +1467,7 @@ export default function PdfEditor() {
         }
       } catch (err) {
         console.error(`Failed to load ${file.name}`, err);
-        const message =
-          err instanceof Error ? err.message : "unknown error";
-        failures.push(`${file.name}: ${message}`);
+        failures.push(`${file.name}: ${userMessage(err, "unknown error")}`);
       }
     }
 
@@ -2081,13 +2068,10 @@ export default function PdfEditor() {
       const getHelvetica = async () =>
         (helveticaFont ??= await output.embedFont(StandardFonts.Helvetica));
 
-      const pdfDocCache = new Map<
+      /** Per source file: its exported pages by page index. */
+      const embeddedPdfPages = new Map<
         string,
-        Awaited<ReturnType<typeof PDFDocument.load>>
-      >();
-      const embeddedPdfPageCache = new Map<
-        string,
-        Awaited<ReturnType<typeof output.embedPdf>>[number]
+        Map<number, EmbeddedSourcePage>
       >();
       const embeddedImageCache = new Map<
         string,
@@ -2097,13 +2081,7 @@ export default function PdfEditor() {
       // Files with form text or markings that can't be drawn into the export.
       const incompleteFiles = new Set<string>();
 
-      const getPdfDoc = async (sourceId: string) => {
-        const existing = pdfDocCache.get(sourceId);
-        if (existing) return existing;
-        const src = sources.find(
-          (s): s is PdfSource => s.id === sourceId && s.kind === "pdf"
-        );
-        if (!src) throw new Error("Missing PDF source for a page");
+      const loadSourcePdf = async (src: PdfSource) => {
         let doc;
         try {
           doc = await PDFDocument.load(src.bytes);
@@ -2118,29 +2096,29 @@ export default function PdfEditor() {
           throw err;
         }
         await updateFormAppearances(pdfLib, doc);
-        pdfDocCache.set(sourceId, doc);
+        markLayers(pdfLib, doc);
         return doc;
       };
 
       const getEmbeddedPdfPage = async (
-        sourceId: string,
+        source: PdfSource,
         pageIndex: number
       ) => {
-        const cacheKey = `${sourceId}:${pageIndex}`;
-        const existing = embeddedPdfPageCache.get(cacheKey);
-        if (existing) return existing;
-        const srcDoc = await getPdfDoc(sourceId);
-        const srcPage = srcDoc.getPage(pageIndex);
-        if (!flattenPage(pdfLib, srcDoc, srcPage)) {
-          const name = sources.find((s) => s.id === sourceId)?.name;
-          if (name) incompleteFiles.add(name);
+        let embedded = embeddedPdfPages.get(source.id);
+        if (!embedded) {
+          const { pages: embeddedPages, complete } = await embedSourcePages(
+            pdfLib,
+            output,
+            await loadSourcePdf(source),
+            pagesToExport
+              .filter((p) => p.sourceId === source.id)
+              .map((p) => p.sourcePageIndex)
+          );
+          if (!complete) incompleteFiles.add(source.name);
+          embedded = embeddedPages;
+          embeddedPdfPages.set(source.id, embedded);
         }
-        const embedded = await output.embedPage(
-          srcPage,
-          visiblePageBox(srcPage)
-        );
-        embeddedPdfPageCache.set(cacheKey, embedded);
-        return embedded;
+        return embedded.get(pageIndex)!;
       };
 
       for (const pageItem of pagesToExport) {
@@ -2182,17 +2160,12 @@ export default function PdfEditor() {
           // Embedding ignores the source page's /Rotate, so we have to
           // re-apply it ourselves on top of the user rotation. Both are
           // stored CW.
-          const srcDoc = await getPdfDoc(src.id);
-          const origRot = srcDoc
-            .getPage(pageItem.sourcePageIndex)
-            .getRotation().angle;
-          const totalCw = (((origRot + pageItem.rotation) % 360) + 360) %
-            360 as 0 | 90 | 180 | 270;
-
-          const embedded = await getEmbeddedPdfPage(
-            src.id,
+          const { embedded, rotation } = await getEmbeddedPdfPage(
+            src,
             pageItem.sourcePageIndex
           );
+          const totalCw = (((rotation + pageItem.rotation) % 360) + 360) %
+            360 as 0 | 90 | 180 | 270;
           const fit = computeFitDraw(
             embedded.width,
             embedded.height,
@@ -2215,10 +2188,18 @@ export default function PdfEditor() {
         } else if (src.kind === "image") {
           let embedded = embeddedImageCache.get(src.id);
           if (!embedded) {
-            embedded =
-              src.embedMime === "image/jpeg"
-                ? await output.embedJpg(src.embedBytes)
-                : await output.embedPng(src.embedBytes);
+            try {
+              embedded =
+                src.embedMime === "image/jpeg"
+                  ? await output.embedJpg(src.embedBytes)
+                  : await output.embedPng(src.embedBytes);
+            } catch {
+              // Browsers accept more than pdf-lib does: animated PNGs, or
+              // pictures cut off at the end. Embed what the preview shows.
+              const { embedBytes, embedMime, name } = src;
+              const img = await decodeImage(embedBytes, embedMime, name);
+              embedded = await output.embedPng(await reencodeAsPng(img));
+            }
             embeddedImageCache.set(src.id, embedded);
           }
           const totalCw = (((pageItem.rotation % 360) + 360) % 360) as
@@ -2432,22 +2413,11 @@ export default function PdfEditor() {
       output.setProducer("PDF Page Editor (client-side)");
       output.setCreator("PDF Page Editor");
 
-      // Encrypt before saving. We reuse the same password for user and
-      // owner roles; exposing only a single field keeps the UI simple.
-      const trimmedPassword = password.trim();
-      if (trimmedPassword) {
-        await output.encrypt({
-          userPassword: trimmedPassword,
-          ownerPassword: trimmedPassword,
-        });
-      }
+      await restoreLayers(pdfLib, output);
 
-      // Disable object streams when encrypting — some readers (notably
-      // Adobe Acrobat) choke on encrypted object streams. For unencrypted
-      // output we leave the default on for smaller files.
-      const outBytes = await output.save(
-        trimmedPassword ? { useObjectStreams: false } : undefined
-      );
+      const outBytes = password
+        ? await savePdfWithPassword(pdfLib, output, password)
+        : await output.save();
       const blob = new Blob([outBytes as BlobPart], {
         type: "application/pdf",
       });
@@ -2481,11 +2451,9 @@ export default function PdfEditor() {
       }
     } catch (err) {
       console.error(err);
-      const message =
-        err instanceof Error
-          ? err.message
-          : "Something went wrong while building the PDF.";
-      setError(message);
+      setError(
+        userMessage(err, "Something went wrong while building the PDF.")
+      );
     } finally {
       setIsExporting(false);
     }
@@ -2511,10 +2479,7 @@ export default function PdfEditor() {
       } catch (e) {
         console.error(e);
         if (gen !== extractTextGenRef.current) return;
-        const message =
-          e instanceof Error
-            ? e.message
-            : "Something went wrong while extracting text.";
+        const message = userMessage(e, "Something went wrong while extracting text.");
         setExtractTextDialog({ status: "error", message });
       }
     })();

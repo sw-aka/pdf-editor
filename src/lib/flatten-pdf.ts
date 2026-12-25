@@ -336,7 +336,10 @@ export function flattenPage(
     return { ref, dict: stream.dict };
   };
 
-  /** Copy the shared dictionaries `newXObject` writes to. */
+  /** The page's names for layers; set by `ownResources`. */
+  let layerNames = context.obj({});
+
+  /** Copy the shared dictionaries that new drawings and layers are added to. */
   const ownResources = () => {
     const shared = context.lookup(
       node.getInheritableAttribute(PDFName.of("Resources"))
@@ -348,7 +351,22 @@ export function flattenPage(
       PDFName.of("XObject"),
       xObjects instanceof lib.PDFDict ? xObjects.clone(context) : context.obj({})
     );
+    const properties = own.lookup(PDFName.of("Properties"));
+    layerNames =
+      properties instanceof lib.PDFDict
+        ? properties.clone(context)
+        : context.obj({});
+    own.set(PDFName.of("Properties"), layerNames);
     node.set(PDFName.of("Resources"), own);
+  };
+
+  /** Draw `content` on the layer the annotation is on, if it is on one. */
+  const onLayer = (annotation: PDFDict, content: string) => {
+    const layer = annotation.get(PDFName.of("OC"));
+    if (!layer) return content;
+    const name = layerNames.uniqueKey("FlatLayer");
+    layerNames.set(name, layer);
+    return `/OC ${name} BDC ${content} EMC`;
   };
 
   /**
@@ -414,7 +432,8 @@ export function flattenPage(
         appearance.dict.set(PDFName.of("Subtype"), PDFName.of("Form"));
         if (operators.length === 0) ownResources();
         const name = node.newXObject("FlatAnnotation", appearance.ref);
-        operators.push(`q ${cm.map((n) => n.toFixed(5)).join(" ")} cm ${name} Do Q`);
+        const content = `q ${cm.map((n) => n.toFixed(5)).join(" ")} cm ${name} Do Q`;
+        operators.push(onLayer(annotation, content));
       } catch {
         complete = false;
       }
