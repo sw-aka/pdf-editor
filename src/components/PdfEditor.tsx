@@ -1252,7 +1252,7 @@ export default function PdfEditor() {
   const [isDragOverDrop, setIsDragOverDrop] = useState(false);
   /** Null: files that are dropped now go to the end. */
   const [dropMark, setDropMark] = useState<DropMark | null>(null);
-  // The dismissible marketing banner at the top of the page. Once closed it
+  // The dismissible note about PDF at the top of the page. Once closed it
   // stays closed for the session (no persistence — a reload brings it back).
   const [showAdobeBanner, setShowAdobeBanner] = useState(true);
 
@@ -3010,12 +3010,13 @@ export default function PdfEditor() {
           data-testid="adobe-banner"
           role="region"
           aria-label="A message about Adobe and PDF"
-          className="-mt-8 -mx-4 sm:-mx-6 lg:-mx-8 flex items-center gap-3 bg-red-600 px-4 sm:px-6 lg:px-8 py-2.5 text-sm font-medium text-white"
+          className="-mt-8 -mx-4 sm:-mx-6 lg:-mx-8 flex items-center gap-3 border-b border-neutral-200 bg-neutral-100 px-4 sm:px-6 lg:px-8 py-2 text-sm text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400"
         >
           <p className="flex-1">
-            Adobe spends <strong>$1.4 billion</strong> &nbsp;a year on advertising to
-            make you think they own PDF. They don&apos;t — PDF is an open
-            standard, and this editor is 100% free.
+            <span className="font-medium text-neutral-900 dark:text-neutral-100">
+              By the way:
+            </span>{" "}
+            PDF is an open standard. Adobe doesn&apos;t own it.
           </p>
           <button
             type="button"
@@ -3024,7 +3025,7 @@ export default function PdfEditor() {
               setShowAdobeBanner(false);
             }}
             aria-label="Dismiss banner"
-            className="relative shrink-0 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded p-1 text-white/90 hover:bg-white/20 hover:text-white transition-colors"
+            className="relative shrink-0 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded p-1 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-neutral-800 dark:hover:text-neutral-100 transition-colors"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"

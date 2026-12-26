@@ -213,21 +213,28 @@ function extractStaticAssetPaths(html) {
 
 /**
  * Files a script can load later, which the HTML doesn't mention: lazy chunks
- * (the editor itself, pdf-lib, ...), named "static/chunks/<name>", and the
- * list of pdf.js files. (The digit keeps out "node_modules/pdfjs-dist/...",
- * a module name in the same scripts. One wrong path blocks every update.)
+ * (the editor itself, pdf-lib, ...), named "static/chunks/<name>", or on
+ * Vercel "static/immutable/chunks/<name>", and the list of pdf.js files. (The
+ * digit keeps out "node_modules/pdfjs-dist/...", a module name in the same
+ * scripts. One wrong path blocks every update.)
  */
 function extractLazyPaths(script) {
   const chunks =
-    script.match(/static\/chunks\/[\w./~-]+\.(?:js|css)(?=["'`])/g) || [];
+    script.match(
+      /static\/(?:[\w-]+\/)?chunks\/[\w./~-]+\.(?:js|css)(?=["'`])/g
+    ) || [];
   const pdfjs = script.match(/\/pdfjs-\d[\w.-]*\/[\w./-]*\w(?=["'`])/g) || [];
   return [...new Set([...chunks.map((m) => `/_next/${m}`), ...pdfjs])];
 }
 
-/** Font files a stylesheet loads once a text needs their characters. */
-function extractFontPaths(css) {
-  const fonts = css.matchAll(/url\(["']?\.\.(\/media\/[\w.~-]+)/g);
-  return [...new Set([...fonts].map((m) => `/_next/static${m[1]}`))];
+/**
+ * Font files the stylesheet at `path` loads once a text needs their
+ * characters. The addresses are relative to it: its folder differs by host.
+ */
+function extractFontPaths(css, path) {
+  const base = new URL(path, self.location.origin);
+  const fonts = css.matchAll(/url\(["']?(\.\.\/media\/[\w.~-]+)/g);
+  return [...new Set([...fonts].map((m) => new URL(m[1], base).pathname))];
 }
 
 /** Deduplicates concurrent background updates (e.g. rapid reloads). */
@@ -285,7 +292,7 @@ async function updateApp(cache) {
     if (/\.js(?:\?|$)/.test(path)) {
       await Promise.all(extractLazyPaths(await asset.text()).map(download));
     } else if (/\.css(?:\?|$)/.test(path)) {
-      await Promise.all(extractFontPaths(await asset.text()).map(download));
+      await Promise.all(extractFontPaths(await asset.text(), path).map(download));
     }
   };
   await Promise.all(files.map(download));
