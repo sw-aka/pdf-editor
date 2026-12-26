@@ -1,0 +1,13 @@
+/**
+ * Resolves in a new task, so that the browser can show progress and react to
+ * clicks in between. Not with a timer: browsers slow those down in hidden tabs.
+ */
+export const nextTask = () =>
+  new Promise<void>((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      port1.close();
+      resolve();
+    };
+    port2.postMessage(null);
+  });

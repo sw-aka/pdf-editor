@@ -17,5 +17,7 @@ export function userMessage(err: unknown, fallback: string): string {
   if (err.name === "ChunkLoadError" || MISSING_FILE.test(err.message)) {
     return MISSING_FILE_MESSAGE;
   }
+  // pdf.js names the broken part, which helps nobody.
+  if (err.name === "InvalidPDFException") return "the file is damaged or not a PDF.";
   return err.message;
 }

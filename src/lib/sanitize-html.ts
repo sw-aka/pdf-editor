@@ -19,7 +19,12 @@ const ALLOWED_TAGS = new Set(
   ).split(" ")
 );
 
+/** Marks the `br` that stands for a page break in the file. */
+export const PAGE_BREAK_CLASS = "page-break";
+
 const ALLOWED_ATTRIBUTES: Record<string, readonly string[]> = {
+  br: ["class"],
+  div: ["dir"],
   img: ["src", "alt"],
   td: ["colspan", "rowspan"],
   th: ["colspan", "rowspan"],
@@ -56,6 +61,9 @@ export function sanitizeDocumentHtml(html: string): string {
     const allowed = ALLOWED_ATTRIBUTES[tag] ?? [];
     for (const { name } of Array.from(el.attributes)) {
       if (!allowed.includes(name)) el.removeAttribute(name);
+    }
+    if (tag === "br" && el.className !== PAGE_BREAK_CLASS) {
+      el.removeAttribute("class");
     }
     if (tag === "img" && !SAFE_IMAGE_SRC.test(el.getAttribute("src") ?? "")) {
       el.remove();

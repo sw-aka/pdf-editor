@@ -14,8 +14,8 @@
  *
  * History model (invariant):
  *   - The whole editing session records exactly ONE global undo entry —
- *     the first change of the session (commit, undo, or redo) passes
- *     `record: true`, everything after passes `record: false`. Toolbar
+ *     the parent does that for the first change it gets with
+ *     `record: true`, live previews pass `record: false`. Toolbar
  *     Undo in the grid therefore reverts the entire session in one step.
  *   - Fine-grained undo/redo inside the editor uses the parent-owned
  *     per-page `history` prop, which persists across editor sessions —
@@ -31,32 +31,67 @@
  * shows 8 resize handles (corners scale both axes, edges one); the text
  * draft shows the same handles in place of the native textarea grip.
  *
- * Saved signature: a selected ink stroke can be persisted
- * (localStorage, see `src/lib/signature.ts`) and re-stamped centered on
- * any page from the Draw tool, then positioned with Select.
+ * Without dragging (WCAG 2.5.7): whatever is dragged can also be done with two
+ * taps. The first one says what (`TapTarget`), the next one where.
+ *
+ * Pointer gestures (invariant): at most one runs at a time. It lives in
+ * `gestureRef`, belongs to one pointer id and ends in exactly one place
+ * (`onStagePointerUp` or `cancelGesture`). State only holds what is drawn
+ * of it (`live`), updated once per animation frame, so nothing that is
+ * saved may be read from state. While a pen is down, touches are the
+ * resting hand and are ignored, and for some seconds after it they do not
+ * draw (`isRestingHand`).
+ *
+ * Signature: drawn on a large area of its own (`SignaturePad`) or taken from
+ * a selected ink stroke. It is put in the middle of the visible part of the
+ * page as ONE ink edit, however many strokes it has, so placing it is one
+ * undo step and it moves, scales and goes as a whole. Saving a copy
+ * (localStorage, see `src/lib/signature.ts`) is up to the user.
  */
 
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
+  useReducer,
   useRef,
   useState,
   type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { flushSync } from "react-dom";
 
 import { userMessage } from "@/lib/app-files";
 import {
   ANNOTATION_FONT_FAMILY,
+  MIN_WHITEOUT_RESIZE,
   TEXT_LINE_HEIGHT,
+  annotationName,
+  annotationPosition,
   displayPointToUpright,
   drawAnnotationsUpright,
   displayRectToUpright,
   displayTextAngle,
+  inkDisplayBox,
+  inkLineWidth,
+  inkStrokes,
   inkSvgPath,
+  loadTextFont,
+  moveAnnotation,
+  placeMessage,
+  resizeInsidePage,
+  scaleBoxBy,
+  scaleBoxFromCorner,
+  scaleInk,
+  selectionMessage,
+  sizeMessage,
+  stepInsidePage,
   textAngleForRotation,
+  textBoxRoom,
   uprightPointToDisplay,
   uprightRectToDisplay,
   type InkAnnotation,
@@ -66,13 +101,22 @@ import {
   type TextAnnotation,
   type WhiteoutAnnotation,
 } from "@/lib/annotations";
+import { clampPan, viewShowing, visiblePart } from "@/lib/page-view";
+import { isRestingHand } from "@/lib/resting-hand";
+import { isNativePlatform } from "@/lib/save";
+import { nextSpoken } from "@/lib/spoken";
+import { cleanText, domTextShift, textWidth, wrapText } from "@/lib/text-layout";
 import {
   loadSavedSignature,
   placeSignature,
   signatureFromInk,
   storeSavedSignature,
+  type SavedSignature,
 } from "@/lib/signature";
+import { SignaturePad, type PadDrawing } from "./SignaturePad";
 import type { PageItem } from "./SortablePage";
+import { useDialogFocus } from "./use-dialog-focus";
+import { useBackToClose } from "@/lib/open-layers";
 
 /** Upright page bitmap + dimensions, provided by the parent on open. */
 export type EditorPageImage = {
@@ -83,6 +127,10 @@ export type EditorPageImage = {
   uprightHeight: number;
 };
 
+/** A button in the row with the options of a tool. */
+const OPTION_BUTTON =
+  "shrink-0 px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800";
+
 type Tool = "select" | "pan" | "text" | "draw" | "whiteout";
 
 const COLORS = [
@@ -90,6 +138,9 @@ const COLORS = [
   { id: "blue", value: "#2563eb", label: "Blue" },
   { id: "red", value: "#dc2626", label: "Red" },
 ] as const;
+
+/** Pen colors of the signature pad: what people sign with. */
+const SIGNATURE_COLORS = COLORS.filter((c) => c.id !== "red");
 
 /** Whiteout fills: cover-with-paper white, redaction-style black. */
 const WHITEOUT_COLORS = [
@@ -126,22 +177,43 @@ const INK_WIDTHS = [
   { id: "lg", label: "L", value: 0.014 },
 ] as const;
 
-/** Continuous pen-width range (slider shows 1–40; S/M/L = 4/8/14). */
+/**
+ * Continuous pen-width range (slider shows 1-40; S/M/L = 4/8/14). Only for
+ * what the user picks: when ink gets smaller or larger, the pen goes with it,
+ * and `inkLineWidth` sees to it that the line can still be seen.
+ */
 const INK_WIDTH_MIN = 0.001;
 const INK_WIDTH_MAX = 0.04;
+const clampInkWidth = (width: number) =>
+  Math.min(INK_WIDTH_MAX, Math.max(INK_WIDTH_MIN, width));
 
 /**
- * A text-tool pointer that travels further than this between down and up
- * is a drag / aborted pinch, not a tap — no text box is placed.
+ * A pointer that travels further than this between down and up is a drag or
+ * an aborted pinch, not a tap.
  */
-const TEXT_TAP_MAX_MOVEMENT_PX = 8;
+const TAP_MAX_MOVEMENT_PX = 8;
+/** The same for a mouse or pen where a short drag is worth something. */
+const EXACT_TAP_MAX_MOVEMENT_PX = 2;
 
 /**
- * Minimum spacing between recorded ink samples, in page-normalized
- * units (~2px on a typical stage). Below this, pointer jitter dominates
+ * Minimum spacing between recorded ink samples, in screen pixels, so a
+ * zoomed-in stroke keeps its detail. Below this, pointer jitter dominates
  * and the smoothed curve picks up wobble.
  */
-const MIN_INK_SAMPLE_DIST = 0.0035;
+const MIN_INK_SAMPLE_PX = 2;
+
+/** Width of the invisible grab area over a stroke, in screen pixels. */
+const INK_HIT_PX = { coarse: 24, fine: 12 };
+
+/** Size of the invisible grab area around a resize handle. */
+const HANDLE_HIT_PX = { coarse: 44, fine: 24 };
+
+/**
+ * Sides shorter than this get no edge handle, only the corners. Ink that is
+ * shorter gets no handles at all: they would cover it, and it could not be
+ * moved.
+ */
+const MIN_EDGE_HANDLE_SIDE_PX = 40;
 
 function genAnnotationId(): string {
   return `ann-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
@@ -174,8 +246,30 @@ const RESIZE_HANDLES: {
   { h: "w", x: 0, y: 0.5, cursor: "ew-resize" },
 ];
 
-/** Smallest whiteout dimension a resize can shrink to (display-normalized). */
-const MIN_WHITEOUT_RESIZE = 0.01;
+/** What the arrow keys do, as a direction in display space. */
+const ARROW_KEYS: Record<string, NormPoint | undefined> = {
+  ArrowLeft: { x: -1, y: 0 },
+  ArrowRight: { x: 1, y: 0 },
+  ArrowUp: { x: 0, y: -1 },
+  ArrowDown: { x: 0, y: 1 },
+};
+
+/** How far one press of an arrow key goes, as a fraction of the page. */
+const ARROW_STEP = 0.01;
+
+/** How far the zoom buttons and an arrow key of the Move tool go. */
+const ZOOM_STEP = 1.5;
+const PAN_STEP = 0.2;
+
+/** How to use each tool without a mouse, read out when the page has focus. */
+const KEYBOARD_HINTS: Record<Tool, string> = {
+  select:
+    "Enter selects the next edit. The arrow keys move it, and with Shift they resize a whiteout or drawing. Delete removes it.",
+  pan: "The arrow keys move around the page while it is zoomed in. Plus and minus zoom.",
+  text: "Enter adds a text box. Escape finishes it, and the arrow keys then move it.",
+  draw: "Drawing needs a mouse, pen or finger. To sign without one, type your name with the Text tool.",
+  whiteout: "Enter adds a whiteout. The arrow keys then move it, and with Shift they resize it.",
+};
 
 /**
  * Apply a handle drag of (dx, dy) to `start`, clamped to the page and to a
@@ -228,7 +322,92 @@ function rotateDelta(
   }
 }
 
-/** In-progress text edit — not committed until blur / Escape / close. */
+/** Where a pointer is in the window. */
+type ClientPoint = { clientX: number; clientY: number };
+
+/** The one pointer gesture in progress on the page (display space). */
+type Gesture = { pointerId: number; from: ClientPoint } & (
+  | { kind: "pan"; panX: number; panY: number }
+  | { kind: "tap" }
+  | {
+      kind: "ink";
+      points: NormPoint[];
+      /** Client position of the last recorded point. */
+      lastX: number;
+      lastY: number;
+    }
+  | { kind: "whiteout"; start: NormPoint; rect: NormRect }
+  | { kind: "move"; id: string; start: NormPoint; dx: number; dy: number }
+  | {
+      kind: "resize";
+      id: string;
+      handle: ResizeHandle;
+      startP: NormPoint;
+      startRect: NormRect;
+      rect: NormRect;
+      /** Ink keeps its shape, a whiteout can be stretched. */
+      keepShape: boolean;
+    }
+  | {
+      kind: "textBox";
+      handle: ResizeHandle;
+      startP: NormPoint;
+      /** The draft as it was when the drag started. */
+      startDraft: TextDraft;
+      /** Textarea px size when the drag started. */
+      startW: number;
+      startH: number;
+    }
+);
+
+/** What the next tap on the page puts in its place. */
+type TapTarget =
+  | { kind: "move"; id: string }
+  | { kind: "resize"; id: string; handle: ResizeHandle }
+  /** The first corner of a new whiteout (display space). */
+  | { kind: "corner"; start: NormPoint };
+
+/** The part of a gesture that is drawn while it runs. */
+type LiveShape =
+  | { kind: "ink"; points: NormPoint[] }
+  | { kind: "whiteout"; rect: NormRect }
+  | { kind: "move"; id: string; dx: number; dy: number }
+  | { kind: "resize"; id: string; from: NormRect; rect: NormRect };
+
+/** How a stroke is drawn differently while it is moved or scaled. */
+type InkTransform = { id: string; dx: number; dy: number; scale: number };
+
+function inkTransform(live: LiveShape): InkTransform | null {
+  if (live.kind === "move") {
+    return { id: live.id, dx: live.dx, dy: live.dy, scale: 1 };
+  }
+  if (live.kind !== "resize") return null;
+  const { id, from, rect } = live;
+  const scale = rect.w / from.w;
+  return {
+    id,
+    dx: rect.x - from.x * scale,
+    dy: rect.y - from.y * scale,
+    scale,
+  };
+}
+
+function liveShape(g: Gesture | null): LiveShape | null {
+  switch (g?.kind) {
+    case "ink":
+      return { kind: "ink", points: [...g.points] };
+    case "whiteout":
+      return { kind: "whiteout", rect: g.rect };
+    case "move":
+      return { kind: "move", id: g.id, dx: g.dx, dy: g.dy };
+    case "resize":
+      return { kind: "resize", id: g.id, from: g.startRect, rect: g.rect };
+    default:
+      return null;
+  }
+}
+
+/** In-progress text edit: not committed until blur / Escape / close. */
 type TextDraft = {
   id: string;
   /** True when the annotation doesn't exist in `annotations` yet. */
@@ -244,7 +423,8 @@ type TextDraft = {
    * Explicit box size set by the resize handles, as fractions of the
    * stage layout (display space) — zoom-bake safe. Unset until the user
    * grabs a handle; the textarea then falls back to its CSS min sizes.
-   * Draft-only: the committed annotation has no box, text never wraps.
+   * Draft-only: the committed annotation has no box, only line breaks where
+   * the box had them (`wrapText`).
    */
   boxW?: number;
   boxH?: number;
@@ -297,6 +477,33 @@ function historyPopRedo(
   return next;
 }
 
+/** Whether somebody who covers something was told that it stays in the file. */
+let isCoverHintShown = false;
+const COVER_HINT =
+  "What is underneath stays in the downloaded file, unless you turn on \"Remove hidden content\" under Options.";
+
+/** `message`, the first time with the hint. */
+function withCoverHint(message: string): string {
+  if (isCoverHintShown) return message;
+  isCoverHintShown = true;
+  return `${message} ${COVER_HINT}`.trim();
+}
+
+/** Border and padding of the box a text is typed in, in px. */
+const TEXT_BOX_EDGE = { x: 3, y: 1 };
+const TEXT_BOX_PLACEHOLDER = "Type here…";
+
+/** Keep the lines as they are in the box: saved text has no width. */
+function wrapLikeBox(text: string, box: HTMLTextAreaElement | null): string {
+  const width = (box?.offsetWidth ?? 0) - 2 * TEXT_BOX_EDGE.x;
+  if (!box || width <= 0) return text;
+  const fontPx = parseFloat(box.style.fontSize);
+  return wrapText(text, width, (line) => textWidth(line, fontPx));
+}
+
+const SIGNATURE_NOT_STORED =
+  "Your browser did not store the signature. You can use it until you close this page.";
+
 type Props = {
   page: PageItem;
   /** 1-based page number for the header label. */
@@ -312,6 +519,14 @@ type Props = {
   renderRegion: (crop: NormRect, pixelWidth: number) => Promise<string | null>;
   /** Persistent per-page undo/redo stacks (see `PageAnnotationHistory`). */
   history: PageAnnotationHistory;
+  /** Whether the download leaves out what a whiteout covers. */
+  removeHidden?: boolean;
+  /**
+   * Called when an open text box begins to hold something that is not in the
+   * edits yet, with a function for the edits as they would be with it. Called
+   * with null once there is nothing left to lose.
+   */
+  onUnsavedText?: (withText: (() => PageAnnotation[]) | null) => void;
   onChangeAnnotations: (
     annotations: PageAnnotation[],
     opts: { record: boolean }
@@ -325,6 +540,8 @@ export function PageAnnotationEditor({
   loadImage,
   renderRegion,
   history,
+  removeHidden = true,
+  onUnsavedText,
   onChangeAnnotations,
   onClose,
 }: Props) {
@@ -356,33 +573,34 @@ export function PageAnnotationEditor({
     selectedIdRef.current = selectedId;
   }, [selectedId]);
 
-  // In-progress gesture state (display space, normalized).
-  const [draftStroke, setDraftStroke] = useState<NormPoint[] | null>(null);
-  const [draftRect, setDraftRect] = useState<NormRect | null>(null);
-  const rectStartRef = useRef<NormPoint | null>(null);
+  /** The running gesture, always current. See `Gesture`. */
+  const gestureRef = useRef<Gesture | null>(null);
+  /** What is on screen of the running gesture; lags by up to a frame. */
+  const [live, setLive] = useState<LiveShape | null>(null);
+  const liveFrameRef = useRef<number | null>(null);
   const [textDraft, setTextDraft] = useState<TextDraft | null>(null);
-  /** Pointerdown position of a potential text-placement tap (client px). */
-  const textTapStartRef = useRef<{ x: number; y: number } | null>(null);
-  /**
-   * Live move of an already-selected annotation (any kind): display-space
-   * delta from where the drag started. Only a pointerdown on the item
-   * that is ALREADY selected starts one — the first tap only selects, so
-   * a stray swipe while navigating can't shove annotations around.
-   */
-  const [moveDrag, setMoveDrag] = useState<{
-    id: string;
-    dx: number;
-    dy: number;
-  } | null>(null);
-  const moveDragStartRef = useRef<NormPoint | null>(null);
+  const [tapFor, setTapFor] = useState<TapTarget | null>(null);
+  /** Only as long as the tool and the selection it was meant for stay. */
+  const tapTarget =
+    tapFor &&
+    (tapFor.kind === "corner"
+      ? tool === "whiteout"
+      : tool === "select" && tapFor.id === selectedId)
+      ? tapFor
+      : null;
+  /** A finger needs larger grab areas than a mouse. */
+  const [coarsePointer] = useState(
+    () => window.matchMedia("(pointer: coarse)").matches
+  );
 
   // Fine-grained per-page history. The stacks live in the parent-owned
   // `history` object so they survive close/reopen; this version counter
   // just forces a re-render (button disabled states) after mutations.
-  const [, setHistoryVersion] = useState(0);
-  const bumpHistory = useCallback(() => setHistoryVersion((v) => v + 1), []);
-  /** Whether this session has already recorded its single global undo entry. */
-  const recordedRef = useRef(false);
+  // Not a `useCallback` over a setter: the React Compiler gives up on this
+  // whole component when the setter comes from `const [, set]`.
+  const [, bumpHistory] = useReducer((v: number) => v + 1, 0);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
 
   const annotationsRef = useRef(annotations);
   useEffect(() => {
@@ -391,41 +609,38 @@ export function PageAnnotationEditor({
 
   const pushChange = useCallback(
     (next: PageAnnotation[], opts: { record: boolean }) => {
-      onChangeAnnotations(next, {
-        record: opts.record && !recordedRef.current,
-      });
-      if (opts.record) recordedRef.current = true;
+      // Set right away: undo or delete may follow in the same event.
+      annotationsRef.current = next;
+      onChangeAnnotations(next, opts);
     },
     [onChangeAnnotations]
   );
 
+  /**
+   * Annotations as they were before a live size / color preview started;
+   * null when none is running.
+   */
+  const previewBaseRef = useRef<PageAnnotation[] | null>(null);
+
+  /** End a live preview: everything since its start is one undo step. */
+  const settlePreview = useCallback(() => {
+    const base = previewBaseRef.current;
+    if (!base) return;
+    previewBaseRef.current = null;
+    historyRecord(history, base);
+    bumpHistory();
+  }, [history, bumpHistory]);
+
   /** Commit a completed gesture: pushes local history + the parent update. */
   const commit = useCallback(
     (next: PageAnnotation[]) => {
+      settlePreview();
       historyRecord(history, annotationsRef.current);
       bumpHistory();
       pushChange(next, { record: true });
     },
-    [history, bumpHistory, pushChange]
+    [history, bumpHistory, pushChange, settlePreview]
   );
-
-  const localUndo = useCallback(() => {
-    const prev = historyPopUndo(history, annotationsRef.current);
-    if (!prev) return;
-    bumpHistory();
-    setSelectedId(null);
-    // `record: true`: an undo of a previous session's edit is this
-    // session's first change and must be capturable by the toolbar Undo.
-    pushChange(prev, { record: true });
-  }, [history, bumpHistory, pushChange]);
-
-  const localRedo = useCallback(() => {
-    const next = historyPopRedo(history, annotationsRef.current);
-    if (!next) return;
-    bumpHistory();
-    setSelectedId(null);
-    pushChange(next, { record: true });
-  }, [history, bumpHistory, pushChange]);
 
   // -------------------------------------------------------------------------
   // Text draft lifecycle
@@ -453,10 +668,12 @@ export function PageAnnotationEditor({
   const [toastVisible, setToastVisible] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = useCallback((message: string) => {
-    setToastMsg(message);
+    setToastMsg((shown) => nextSpoken(shown, message));
     setToastVisible(true);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setToastVisible(false), 4500);
+    // A long message needs more time to read.
+    const shownMs = Math.max(4500, message.length * 70);
+    toastTimerRef.current = setTimeout(() => setToastVisible(false), shownMs);
   }, []);
   useEffect(() => {
     return () => {
@@ -474,6 +691,16 @@ export function PageAnnotationEditor({
     showHelpRef.current = showHelp;
   }, [showHelp]);
 
+  /** For people who don't see what happened. The toast is for everybody. */
+  const [spoken, setSpoken] = useState("");
+  const say = useCallback(
+    (message: string) => setSpoken((shown) => nextSpoken(shown, message)),
+    []
+  );
+
+  /** The text box opened with Enter. Escape hands it to the arrow keys. */
+  const keyboardDraftIdRef = useRef<string | null>(null);
+
   /**
    * Fold the open text draft into the committed annotations. Empty text
    * discards a new draft or deletes the existing annotation being edited.
@@ -485,9 +712,11 @@ export function PageAnnotationEditor({
     // this in the same tick, and the state-mirroring effect runs too late
     // to stop the second call from double-committing.
     textDraftRef.current = null;
+    keyboardDraftIdRef.current = null;
     setTextDraft(null);
     const current = annotationsRef.current;
-    const trimmed = draft.value.replace(/\s+$/g, "");
+    const trimmed = cleanText(draft.value).trimEnd();
+    const text = wrapLikeBox(trimmed, textareaRef.current);
     if (draft.isNew) {
       if (trimmed.length === 0) {
         // Abandoned untouched — probably a failed attempt to tap
@@ -507,7 +736,7 @@ export function PageAnnotationEditor({
         kind: "text",
         x: draft.x,
         y: draft.y,
-        text: trimmed,
+        text,
         size: draft.size,
         color: draft.color,
         angle: draft.angle,
@@ -521,36 +750,118 @@ export function PageAnnotationEditor({
     );
     if (!existing) return;
     if (trimmed.length === 0) {
+      setSelectedId(null);
+      say(`${annotationName(existing)} deleted.`);
       commit(current.filter((a) => a.id !== draft.id));
-    } else if (trimmed !== existing.text) {
-      commit(
-        current.map((a) =>
-          a.id === draft.id ? { ...existing, text: trimmed } : a
-        )
-      );
+      return;
     }
-  }, [commit, showToast]);
+    // Resizing the box to the left or top moves the text. The tolerance
+    // hides rounding from the trip through display space.
+    const moved =
+      Math.abs(draft.x - existing.x) > 1e-6 ||
+      Math.abs(draft.y - existing.y) > 1e-6;
+    if (
+      trimmed === existing.text &&
+      (draft.boxW == null || text === trimmed) &&
+      draft.size === existing.size &&
+      draft.color === existing.color &&
+      !moved
+    ) {
+      return;
+    }
+    const next: TextAnnotation = {
+      ...existing,
+      text,
+      size: draft.size,
+      color: draft.color,
+      ...(moved ? { x: draft.x, y: draft.y } : {}),
+    };
+    commit(current.map((a) => (a.id === draft.id ? next : a)));
+  }, [commit, showToast, say]);
+
+  // Said to the main screen, which asks before the tab is closed.
+  const editedText = annotations.find((a) => a.id === textDraft?.id);
+  const savedText = editedText?.kind === "text" ? editedText.text : "";
+  const hasUnsavedText =
+    textDraft !== null && cleanText(textDraft.value).trimEnd() !== savedText;
+  const editsWithText = (): PageAnnotation[] => {
+    const draft = textDraftRef.current;
+    const current = annotationsRef.current;
+    const trimmed = cleanText(draft?.value ?? "").trimEnd();
+    if (!draft) return current;
+    // Closing an emptied box deletes its text.
+    if (!trimmed) return current.filter((a) => a.id !== draft.id);
+    const { id, x, y, size, color, angle } = draft;
+    const text = wrapLikeBox(trimmed, textareaRef.current);
+    const edit: TextAnnotation = { id, kind: "text", x, y, text, size, color, angle };
+    return draft.isNew ? [...current, edit] : current.map((a) => (a.id === id ? edit : a));
+  };
+  const tellUnsavedText = useEffectEvent((hasUnsaved: boolean) =>
+    onUnsavedText?.(hasUnsaved ? editsWithText : null)
+  );
+  useEffect(() => {
+    if (!hasUnsavedText) return;
+    tellUnsavedText(true);
+    return () => tellUnsavedText(false);
+  }, [hasUnsavedText]);
 
   const commitTextDraftRef = useRef(commitTextDraft);
   useEffect(() => {
     commitTextDraftRef.current = commitTextDraft;
   }, [commitTextDraft]);
 
+  // Undo, redo, clear and delete all act on the saved edits, so an open
+  // text box is saved (or, when it is the thing deleted, closed) first.
+
+  const localUndo = useCallback(() => {
+    commitTextDraftRef.current();
+    settlePreview();
+    const prev = historyPopUndo(history, annotationsRef.current);
+    if (!prev) return;
+    bumpHistory();
+    setSelectedId(null);
+    // `record: true`: an undo of a previous session's edit is this
+    // session's first change and must be capturable by the toolbar Undo.
+    pushChange(prev, { record: true });
+    say("Undone.");
+  }, [history, bumpHistory, pushChange, settlePreview, say]);
+
+  const localRedo = useCallback(() => {
+    commitTextDraftRef.current();
+    settlePreview();
+    const next = historyPopRedo(history, annotationsRef.current);
+    if (!next) return;
+    bumpHistory();
+    setSelectedId(null);
+    pushChange(next, { record: true });
+    say("Redone.");
+  }, [history, bumpHistory, pushChange, settlePreview, say]);
+
   const deleteSelected = useCallback(() => {
     const id = selectedIdRef.current;
     if (!id) return;
+    if (textDraftRef.current?.id === id) {
+      textDraftRef.current = null;
+      setTextDraft(null);
+    } else {
+      commitTextDraftRef.current();
+    }
     setSelectedId(null);
+    const ann = annotationsRef.current.find((a) => a.id === id);
+    if (!ann) return;
+    say(`${annotationName(ann)} deleted.`);
     commit(annotationsRef.current.filter((a) => a.id !== id));
-  }, [commit]);
+  }, [commit, say]);
 
   // -------------------------------------------------------------------------
-  // Saved signature — persist one ink stroke and re-stamp it on any page
+  // Signature: draw one on the pad or save a stroke, place it on any page
   //
-  // "Save as signature" (Select tool, ink selected) stores the stroke
-  // shape-normalized in localStorage; "Insert signature" (Draw tool)
-  // stamps it centered on the page, upright in *display* space so it
-  // always reads correctly regardless of page rotation, then hands it to
-  // the Select tool for positioning. See `src/lib/signature.ts`.
+  // "New signature" (Draw tool) opens the pad. "Save as signature" (Select
+  // tool, ink selected) stores the stroke shape-normalized in localStorage;
+  // "Insert signature" (Draw tool) stamps the stored one. Both land in the
+  // middle of what is visible, upright in *display* space so they always
+  // read correctly regardless of page rotation, and are handed to the
+  // Select tool for positioning. See `src/lib/signature.ts`.
   // -------------------------------------------------------------------------
 
   // Lazy read is safe: the whole editor renders with ssr:false.
@@ -568,6 +879,16 @@ export function PageAnnotationEditor({
     };
   }, []);
 
+  const [signaturePadOpen, setSignaturePadOpen] = useState(false);
+  /** A drawing the pad was closed with. Gone when the editor is closed. */
+  const [padDrawing, setPadDrawing] = useState<PadDrawing | null>(null);
+
+  /** False: the browser refused, it only lasts until the page is closed. */
+  const saveSignature = (sig: SavedSignature) => {
+    setSavedSignature(sig);
+    return storeSavedSignature(sig);
+  };
+
   const saveSelectedAsSignature = () => {
     const ann = annotationsRef.current.find(
       (a): a is InkAnnotation =>
@@ -579,39 +900,71 @@ export function PageAnnotationEditor({
       ann.width,
       ann.color,
       image.uprightWidth,
-      image.uprightHeight
+      image.uprightHeight,
+      ann.starts
     );
     if (!sig) return;
-    setSavedSignature(sig);
-    storeSavedSignature(sig);
-    setSignatureJustSaved(true);
     if (signatureFlashRef.current) clearTimeout(signatureFlashRef.current);
+    if (!saveSignature(sig)) {
+      setSignatureJustSaved(false);
+      showToast(SIGNATURE_NOT_STORED);
+      return;
+    }
+    setSignatureJustSaved(true);
     signatureFlashRef.current = setTimeout(
       () => setSignatureJustSaved(false),
       1500
     );
   };
 
-  const insertSignature = () => {
-    if (!savedSignature || !layout) return;
+  /** For buttons that disappear when they are pressed. */
+  const andKeepFocus = (action: () => void) => {
+    action(); // first, or an open text box is saved as a step of its own
+    dialogRef.current?.focus({ preventScroll: true });
+  };
+
+  /** Returns what to tell the user. */
+  const forgetSignature = () => {
+    setSavedSignature(null);
+    return storeSavedSignature(null)
+      ? "Signature removed from this device."
+      : "Your browser did not remove the stored signature. It may come back after you reload this page.";
+  };
+
+  const insertSignature = (sig: SavedSignature) => {
+    if (!layout) return;
     commitTextDraftRef.current();
-    const placed = placeSignature(savedSignature, layout.w, layout.h);
+    const placed = placeSignature(sig, layout.w, layout.h, partInView());
     const ann: InkAnnotation = {
       id: genAnnotationId(),
       kind: "ink",
       points: placed.points.map((p) => displayPointToUpright(p, rotation)),
-      width: Math.min(
-        INK_WIDTH_MAX,
-        Math.max(INK_WIDTH_MIN, placed.widthFrac)
-      ),
-      color: savedSignature.color,
+      ...(sig.starts ? { starts: sig.starts } : {}),
+      width: Math.min(INK_WIDTH_MAX, placed.widthFrac),
+      color: sig.color,
     };
     commit([...annotationsRef.current, ann]);
     // Hand straight to Select so the user can drag it into position.
     setTool("select");
     setEyedropper(null);
     setSelectedId(ann.id);
-    setInkWidth(ann.width);
+    setInkWidth(clampInkWidth(ann.width));
+    // It is hardly ever right in the middle of the page.
+    setTapFor({ kind: "move", id: ann.id });
+    showToast(
+      "Signature added. Tap where it should go, or drag it. Drag a corner to resize it."
+    );
+  };
+
+  const placeDrawnSignature = (sig: SavedSignature, save: boolean) => {
+    // First, because nothing behind an open dialog takes the focus or is read
+    // out.
+    flushSync(() => setSignaturePadOpen(false));
+    setPadDrawing(null);
+    insertSignature(sig);
+    // From there the arrow keys move it.
+    stageRef.current?.focus({ preventScroll: true });
+    if (save && !saveSignature(sig)) showToast(SIGNATURE_NOT_STORED);
   };
 
   // -------------------------------------------------------------------------
@@ -641,8 +994,18 @@ export function PageAnnotationEditor({
       a.kind === "whiteout" && a.id === selectedId
   ) ?? null;
 
-  /** Annotations as they were before the current slider drag started. */
-  const sizeDragBaseRef = useRef<PageAnnotation[] | null>(null);
+  /**
+   * Apply a restyle of the selected annotation. `commit: false` previews
+   * it live, `commit: true` ends the preview. The first step already makes
+   * the session's grid undo entry, which must hold the unchanged page.
+   */
+  const pushRestyle = (next: PageAnnotation[], opts: { commit: boolean }) => {
+    if (!previewBaseRef.current) {
+      previewBaseRef.current = annotationsRef.current;
+    }
+    pushChange(next, { record: true });
+    if (opts.commit) settlePreview();
+  };
 
   /**
    * Resize the selected annotation of `kind` (text `size` / ink `width`).
@@ -663,7 +1026,7 @@ export function PageAnnotationEditor({
         : target.kind === "ink"
           ? target.width
           : NaN;
-    if (opts.commit && !sizeDragBaseRef.current && current === clamped) {
+    if (opts.commit && !previewBaseRef.current && current === clamped) {
       return;
     }
     const next = annotationsRef.current.map((a) => {
@@ -672,18 +1035,7 @@ export function PageAnnotationEditor({
       if (a.kind === "ink") return { ...a, width: clamped };
       return a;
     });
-    if (opts.commit) {
-      const base = sizeDragBaseRef.current ?? annotationsRef.current;
-      sizeDragBaseRef.current = null;
-      historyRecord(history, base);
-      bumpHistory();
-      pushChange(next, { record: true });
-    } else {
-      if (!sizeDragBaseRef.current) {
-        sizeDragBaseRef.current = annotationsRef.current;
-      }
-      pushChange(next, { record: false });
-    }
+    pushRestyle(next, opts);
   };
 
   const applyTextSize = (size: number, opts: { commit: boolean }) => {
@@ -698,9 +1050,69 @@ export function PageAnnotationEditor({
   };
 
   const applyInkWidth = (width: number, opts: { commit: boolean }) => {
-    const clamped = Math.min(INK_WIDTH_MAX, Math.max(INK_WIDTH_MIN, width));
+    const clamped = clampInkWidth(width);
     setInkWidth(clamped);
     applySizeToSelected("ink", clamped, opts);
+  };
+
+  // -------------------------------------------------------------------------
+  // Pointer gesture core: one gesture, one owning pointer
+  // -------------------------------------------------------------------------
+
+  /** Forget the running gesture and take its preview off the screen. */
+  const clearGesture = () => {
+    gestureRef.current = null;
+    if (liveFrameRef.current !== null) {
+      cancelAnimationFrame(liveFrameRef.current);
+      liveFrameRef.current = null;
+    }
+    setLive(null);
+  };
+
+  /** Redraw the running gesture, at most once per animation frame. */
+  const drawLiveSoon = () => {
+    if (liveFrameRef.current !== null) return;
+    liveFrameRef.current = requestAnimationFrame(() => {
+      liveFrameRef.current = null;
+      setLive(liveShape(gestureRef.current));
+    });
+  };
+  useEffect(() => {
+    return () => {
+      if (liveFrameRef.current !== null) {
+        cancelAnimationFrame(liveFrameRef.current);
+      }
+    };
+  }, []);
+
+  const commitInk = (points: NormPoint[]) => {
+    commit([
+      ...annotationsRef.current,
+      {
+        id: genAnnotationId(),
+        kind: "ink",
+        points: points.map((p) => displayPointToUpright(p, rotation)),
+        width: inkWidth,
+        color,
+      },
+    ]);
+  };
+
+  /**
+   * Abort the running gesture, if any: the page goes back to how it was.
+   * `keepInk` saves a stroke the system interrupted. A lone dot is not
+   * kept, it is a touch that never became a stroke.
+   */
+  const cancelGesture = (opts: { keepInk: boolean }) => {
+    const g = gestureRef.current;
+    if (!g) return;
+    clearGesture();
+    if (g.kind === "ink" && opts.keepInk && g.points.length > 1) {
+      commitInk(g.points);
+    } else if (g.kind === "textBox") {
+      const { id, x, y, boxW, boxH } = g.startDraft;
+      setTextDraft((d) => (d?.id === id ? { ...d, x, y, boxW, boxH } : d));
+    }
   };
 
   /**
@@ -712,6 +1124,8 @@ export function PageAnnotationEditor({
    */
   const switchTool = (next: Tool) => {
     if (next === tool) return;
+    cancelGesture({ keepInk: true });
+    settlePreview();
     if (next === "select" || next === "draw" || next === "whiteout") {
       commitTextDraftRef.current();
     }
@@ -720,11 +1134,9 @@ export function PageAnnotationEditor({
     emptyDraftStreakRef.current = 0;
     setSelectedId(null);
     setEyedropper(null);
+    setTapFor(null);
     setTool(next);
   };
-
-  /** Annotations as they were before a live color preview started. */
-  const colorDragBaseRef = useRef<PageAnnotation[] | null>(null);
 
   /**
    * Recolor the selected annotation (any kind). Same preview/commit
@@ -739,22 +1151,11 @@ export function PageAnnotationEditor({
     if (!target) return;
     const current =
       target.kind === "whiteout" ? (target.color ?? "#ffffff") : target.color;
-    if (opts.commit && !colorDragBaseRef.current && current === hex) return;
+    if (opts.commit && !previewBaseRef.current && current === hex) return;
     const next = annotationsRef.current.map((a) =>
       a.id === selId ? { ...a, color: hex } : a
     );
-    if (opts.commit) {
-      const base = colorDragBaseRef.current ?? annotationsRef.current;
-      colorDragBaseRef.current = null;
-      historyRecord(history, base);
-      bumpHistory();
-      pushChange(next, { record: true });
-    } else {
-      if (!colorDragBaseRef.current) {
-        colorDragBaseRef.current = annotationsRef.current;
-      }
-      pushChange(next, { record: false });
-    }
+    pushRestyle(next, opts);
   };
 
   /**
@@ -786,17 +1187,26 @@ export function PageAnnotationEditor({
   };
 
   const clearAllEdits = () => {
-    setTextDraft(null);
+    commitTextDraftRef.current();
     setSelectedId(null);
     if (annotationsRef.current.length === 0) return;
     commit([]);
+    say("All edits of this page removed.");
   };
 
   /** Commit any pending text, then close. Used by Done / backdrop / Escape. */
+  const finishGestureRef = useRef(() => {});
+  useEffect(() => {
+    finishGestureRef.current = () => cancelGesture({ keepInk: true });
+  });
+
   const handleClose = useCallback(() => {
+    finishGestureRef.current();
     commitTextDraftRef.current();
+    settlePreview();
     onClose();
-  }, [onClose]);
+  }, [onClose, settlePreview]);
+  useBackToClose(handleClose);
 
   // -------------------------------------------------------------------------
   // Image loading + stage sizing
@@ -824,6 +1234,18 @@ export function PageAnnotationEditor({
     };
     // Intentionally mount-only: the page bitmap doesn't change while the
     // editor is open (annotations are overlaid as DOM/SVG, not baked here).
+  }, []);
+
+  /** How far the browser has to move text (`domTextShift`), known with the font. */
+  const [textShift, setTextShift] = useState(domTextShift);
+  useEffect(() => {
+    let cancelled = false;
+    void loadTextFont().then(() => {
+      if (!cancelled) setTextShift(domTextShift());
+    });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   // -------------------------------------------------------------------------
@@ -920,6 +1342,8 @@ export function PageAnnotationEditor({
   const stageRef = useRef<HTMLDivElement>(null);
   /** Top toolbar — text-draft blur into it must not commit the draft. */
   const toolbarRef = useRef<HTMLDivElement>(null);
+  /** The row in it whose controls depend on the tool and the selection. */
+  const optionsRowRef = useRef<HTMLDivElement>(null);
   const [containerSize, setContainerSize] = useState<{
     w: number;
     h: number;
@@ -960,12 +1384,9 @@ export function PageAnnotationEditor({
   const [bakedZoom, setBakedZoom] = useState(1);
 
   /** Actual layout pixel size of the stage (fit size × baked zoom). */
-  const layout = stage
-    ? {
-        w: Math.max(1, Math.round(stage.w * bakedZoom)),
-        h: Math.max(1, Math.round(stage.h * bakedZoom)),
-      }
-    : null;
+  const layoutW = stage ? Math.max(1, Math.round(stage.w * bakedZoom)) : 0;
+  const layoutH = stage ? Math.max(1, Math.round(stage.h * bakedZoom)) : 0;
+  const layout = stage ? { w: layoutW, h: layoutH } : null;
   const layoutMinDim = layout ? Math.min(layout.w, layout.h) : 0;
 
   // -------------------------------------------------------------------------
@@ -982,7 +1403,18 @@ export function PageAnnotationEditor({
   // already includes the scale.
   // -------------------------------------------------------------------------
 
-  const MAX_ZOOM = 5;
+  // A receipt several metres long, or a banner, would stay a thin strip at 5x.
+  // It gets as wide (or high) as the screen, but not larger than browsers draw.
+  const maxZoom =
+    stage && containerSize
+      ? Math.max(
+          5,
+          Math.min(
+            Math.max(containerSize.w / stage.w, containerSize.h / stage.h),
+            16_000 / Math.max(stage.w, stage.h)
+          )
+        )
+      : 5;
   const [view, setView] = useState({ zoom: 1, panX: 0, panY: 0 });
   const viewRef = useRef(view);
   useEffect(() => {
@@ -999,25 +1431,24 @@ export function PageAnnotationEditor({
   } | null>(null);
   /** True from the second finger landing until all fingers lift. */
   const suppressToolsRef = useRef(false);
-  /**
-   * Active pan-tool drag: the owning pointer, its start position, and the
-   * pan offset at that moment. Bound to one pointerId — without that, a
-   * second finger's moves also feed the pan and the view jumps between
-   * fingers instead of pinch-zooming.
-   */
-  const panDragRef = useRef<{
-    pointerId: number;
-    x: number;
-    y: number;
-    panX: number;
-    panY: number;
-  } | null>(null);
-
-  /** Pan is clamped so the stage can never be flung fully out of view. */
-  const clampPan = (v: number, dim: number, zoom: number) => {
-    const limit = ((zoom - 1) * dim) / 2;
-    return Math.min(limit, Math.max(-limit, v));
-  };
+  /** The pen touching the page, if any. */
+  const penIdRef = useRef<number | null>(null);
+  /** When a pen was last lifted off the page. */
+  const penEndRef = useRef(-Infinity);
+  // On window: the pen can lift outside the stage area.
+  useEffect(() => {
+    const onEnd = (e: PointerEvent) => {
+      if (e.pointerId !== penIdRef.current) return;
+      penIdRef.current = null;
+      penEndRef.current = performance.now();
+    };
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+    return () => {
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+    };
+  }, []);
 
   /**
    * Compute the view that keeps the content point under `anchor` (client
@@ -1047,31 +1478,55 @@ export function PageAnnotationEditor({
     [stage]
   );
 
+  /**
+   * Measure the pinch from here on. With three fingers the two that count
+   * change when one is lifted, and the page must not jump.
+   */
+  const startPinch = () => {
+    const [a, b] = [...activePointersRef.current.values()];
+    pinchRef.current = b
+      ? {
+          dist0: Math.hypot(b.x - a.x, b.y - a.y) || 1,
+          mid0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
+          zoom0: viewRef.current.zoom,
+          pan0: { x: viewRef.current.panX, y: viewRef.current.panY },
+        }
+      : null;
+  };
+
+  /** Where new things go: not off the screen when the page is zoomed in. */
+  const partInView = () =>
+    stage && containerSize
+      ? visiblePart(viewRef.current, stage, containerSize)
+      : undefined;
+
   const onContainerPointerDownCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (e.pointerType !== "touch") return;
     const pts = activePointersRef.current;
+    if (e.pointerType === "pen") {
+      penIdRef.current = e.pointerId;
+      // The hand often lands before the pen: drop what it started.
+      if (pts.size > 0) {
+        pts.clear();
+        pinchRef.current = null;
+        suppressToolsRef.current = false;
+        cancelGesture({ keepInk: false });
+      }
+      return;
+    }
+    if (e.pointerType !== "touch") return;
+    if (penIdRef.current !== null) {
+      // A hand resting on the page while the pen writes.
+      e.stopPropagation();
+      return;
+    }
     pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (pts.size === 2) {
       // Second finger = pinch. Throw away whatever the first finger
-      // started (drawing OR panning) and lock the tools out for this
-      // gesture — the pinch handler owns the view from here.
-      setDraftStroke(null);
-      setDraftRect(null);
-      rectStartRef.current = null;
-      panDragRef.current = null;
-      setMoveDrag(null);
-      moveDragStartRef.current = null;
-      setWhiteoutResizeRect(null);
-      whiteoutResizeRef.current = null;
-      draftResizeRef.current = null;
+      // started (drawing, panning, a tap for a text box) and lock the
+      // tools out for this gesture: the pinch handler owns the view now.
+      cancelGesture({ keepInk: false });
       suppressToolsRef.current = true;
-      const [a, b] = [...pts.values()];
-      pinchRef.current = {
-        dist0: Math.hypot(b.x - a.x, b.y - a.y) || 1,
-        mid0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 },
-        zoom0: viewRef.current.zoom,
-        pan0: { x: viewRef.current.panX, y: viewRef.current.panY },
-      };
+      startPinch();
     }
   };
 
@@ -1086,17 +1541,18 @@ export function PageAnnotationEditor({
     const dist = Math.hypot(b.x - a.x, b.y - a.y) || 1;
     const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     const zoom = Math.min(
-      MAX_ZOOM,
+      maxZoom,
       Math.max(1, pinch.zoom0 * (dist / pinch.dist0))
     );
-    setView(anchoredView(pinch.mid0, mid, pinch.zoom0, pinch.pan0, zoom));
+    const next = anchoredView(pinch.mid0, mid, pinch.zoom0, pinch.pan0, zoom);
+    viewRef.current = next; // a finger may lift before the next render
+    setView(next);
   };
 
   const onContainerPointerEndCapture = (e: ReactPointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== "touch") return;
     const pts = activePointersRef.current;
-    pts.delete(e.pointerId);
-    if (pts.size < 2) pinchRef.current = null;
+    if (pts.delete(e.pointerId)) startPinch();
     if (pts.size === 0) suppressToolsRef.current = false;
   };
 
@@ -1111,7 +1567,7 @@ export function PageAnnotationEditor({
       if (e.ctrlKey) {
         e.preventDefault();
         const zoom = Math.min(
-          MAX_ZOOM,
+          maxZoom,
           Math.max(1, v.zoom * Math.exp(-e.deltaY * 0.01))
         );
         const anchor = { x: e.clientX, y: e.clientY };
@@ -1130,11 +1586,37 @@ export function PageAnnotationEditor({
     };
     el.addEventListener("wheel", onWheel, { passive: false });
     return () => el.removeEventListener("wheel", onWheel);
-  }, [anchoredView, stage]);
+  }, [anchoredView, stage, maxZoom]);
 
   const resetView = () => {
     setView({ zoom: 1, panX: 0, panY: 0 });
     setBakedZoom(1);
+  };
+
+  /** Zoom without a pinch or a wheel: the middle of the screen stays. */
+  const zoomBy = (factor: number) => {
+    const middle = visibleMiddle();
+    setView((v) => {
+      const next = Math.min(maxZoom, v.zoom * factor);
+      const zoom = next < 1.01 ? 1 : next; // decimals are not exact
+      const pan = { x: v.panX, y: v.panY };
+      return anchoredView(middle, middle, v.zoom, pan, zoom);
+    });
+  };
+
+  const visibleMiddle = () => {
+    const box = containerRef.current!.getBoundingClientRect();
+    return { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+  };
+
+  /** Move around the page by a part of the screen, for arrow keys. */
+  const panBy = (dx: number, dy: number) => {
+    if (!stage || !containerSize) return;
+    setView((v) => ({
+      zoom: v.zoom,
+      panX: clampPan(v.panX - dx * containerSize.w, stage.w, v.zoom),
+      panY: clampPan(v.panY - dy * containerSize.h, stage.h, v.zoom),
+    }));
   };
 
   // -------------------------------------------------------------------------
@@ -1142,13 +1624,16 @@ export function PageAnnotationEditor({
   //
   // Focusing the text-draft textarea opens the keyboard; browsers respond
   // by scrolling the focused element into view, which visibly shoves and
-  // shifts the whole fixed-position editor. Instead: pin the document
-  // scroll back to 0 so the toolbar and page stay anchored, and only when
+  // shifts the whole fixed-position editor. Instead: put the document
+  // scroll back where it was when the editor opened, so the toolbar and page
+  // stay anchored and the grid behind keeps its place, and only when
   // the textarea would actually sit under the keyboard, slide the stage up
   // by exactly the overlap (undone when the keyboard closes).
   // -------------------------------------------------------------------------
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  /** Where the page grid was scrolled to when the editor opened. */
+  const [gridScrollY] = useState(() => window.scrollY);
   /** Upward translation (px) applied to the stage wrapper. */
   const [keyboardShift, setKeyboardShift] = useState(0);
 
@@ -1164,7 +1649,9 @@ export function PageAnnotationEditor({
       return;
     }
     // Undo the browser's own scroll-into-view of the focused textarea.
-    if (window.scrollY !== 0) window.scrollTo(0, 0);
+    if (Math.abs(window.scrollY - gridScrollY) > 1) {
+      window.scrollTo(0, gridScrollY);
+    }
     const ta = textareaRef.current;
     // Keyboard open without an open draft — nothing of ours to reveal.
     if (!ta) {
@@ -1179,7 +1666,7 @@ export function PageAnnotationEditor({
       const bottom = ta.getBoundingClientRect().bottom + prev;
       return Math.max(0, bottom + margin - keyboardTop);
     });
-  }, []);
+  }, [gridScrollY]);
 
   useEffect(() => {
     const vv = window.visualViewport;
@@ -1276,7 +1763,7 @@ export function PageAnnotationEditor({
   // Pointer handling on the stage
   // -------------------------------------------------------------------------
 
-  const pointerToNorm = (e: ReactPointerEvent): NormPoint => {
+  const pointerToNorm = (e: ClientPoint): NormPoint => {
     const rect = stageRef.current!.getBoundingClientRect();
     return {
       x: Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)),
@@ -1297,8 +1784,25 @@ export function PageAnnotationEditor({
     }
   };
 
+  type NewGesture = Gesture extends infer G
+    ? G extends Gesture
+      ? Omit<G, "pointerId" | "from">
+      : never
+    : never;
+
+  /** Start a gesture, owned by the pointer of `e`. */
+  const startGesture = (e: ReactPointerEvent<Element>, start: NewGesture) => {
+    // Normally nothing is running here; a lost pointerup leaves one behind.
+    cancelGesture({ keepInk: true });
+    capturePointer(e);
+    const from = { clientX: e.clientX, clientY: e.clientY };
+    const gesture = { ...start, pointerId: e.pointerId, from } as Gesture;
+    gestureRef.current = gesture;
+    setLive(liveShape(gesture));
+  };
+
   const onStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!stage) return;
+    if (!stage || e.button !== 0) return;
     // A pinch is in progress (or just was) — this pointer is part of the
     // zoom gesture, not a tool action.
     if (suppressToolsRef.current) return;
@@ -1316,14 +1820,11 @@ export function PageAnnotationEditor({
     if (tool === "pan") {
       // Pure navigation: keep the open draft and selection untouched.
       e.preventDefault();
-      capturePointer(e);
-      panDragRef.current = {
-        pointerId: e.pointerId,
-        x: e.clientX,
-        y: e.clientY,
+      startGesture(e, {
+        kind: "pan",
         panX: viewRef.current.panX,
         panY: viewRef.current.panY,
-      };
+      });
       return;
     }
     // Cancel the compatibility mouse events for this pointer. On touch,
@@ -1334,134 +1835,194 @@ export function PageAnnotationEditor({
     // Only react to events on the stage surface itself — annotation
     // elements stop propagation for their own interactions.
     const p = pointerToNorm(e);
+    // It moves along the page between two words. Two fingers still zoom.
+    if (tool === "draw" && !tapTarget && isRestingHand(e, penEndRef.current)) {
+      return;
+    }
     commitTextDraftRef.current();
+    if (tapTarget && tapTarget.kind !== "corner") {
+      startGesture(e, { kind: "tap" });
+      return;
+    }
     setSelectedId(null);
 
     if (tool === "draw") {
-      capturePointer(e);
-      setDraftStroke([p]);
+      startGesture(e, {
+        kind: "ink",
+        points: [p],
+        lastX: e.clientX,
+        lastY: e.clientY,
+      });
     } else if (tool === "whiteout") {
-      capturePointer(e);
-      rectStartRef.current = p;
-      setDraftRect({ x: p.x, y: p.y, w: 0, h: 0 });
+      startGesture(e, {
+        kind: "whiteout",
+        start: p,
+        rect: { x: p.x, y: p.y, w: 0, h: 0 },
+      });
     } else if (tool === "text") {
-      // Remember where the pointer went down so pointerup can tell a
-      // tap (place a text box) from a drag or aborted pinch (don't).
       // The textarea itself mounts on pointer UP: if it mounted here,
       // the browser's follow-up mousedown on the stage would move
       // focus away and instantly blur-commit the empty draft.
-      textTapStartRef.current = { x: e.clientX, y: e.clientY };
+      startGesture(e, { kind: "tap" });
     }
   };
 
-  const onStagePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    const panDrag = panDragRef.current;
-    if (panDrag && stage) {
-      // Only the owning pointer moves the pan; a pinch (suppress) has
-      // already cleared the drag via the container capture handler.
-      if (
-        suppressToolsRef.current ||
-        e.pointerId !== panDrag.pointerId
-      ) {
+  /**
+   * Feed a pointer position into the running gesture. The gesture is
+   * updated in place; the screen follows on the next frame.
+   */
+  const trackGesture = (
+    g: Gesture,
+    e: ClientPoint,
+    last: boolean
+  ) => {
+    const p = pointerToNorm(e);
+    switch (g.kind) {
+      case "pan": {
+        if (!stage) return;
+        const zoom = viewRef.current.zoom;
+        setView({
+          zoom,
+          panX: clampPan(g.panX + e.clientX - g.from.clientX, stage.w, zoom),
+          panY: clampPan(g.panY + e.clientY - g.from.clientY, stage.h, zoom),
+        });
         return;
       }
-      const zoom = viewRef.current.zoom;
-      setView({
-        zoom,
-        panX: clampPan(panDrag.panX + e.clientX - panDrag.x, stage.w, zoom),
-        panY: clampPan(panDrag.panY + e.clientY - panDrag.y, stage.h, zoom),
-      });
-      return;
-    }
-    if (draftStroke) {
-      const p = pointerToNorm(e);
-      setDraftStroke((prev) => {
-        if (!prev) return prev;
+      case "ink": {
         // Thin the samples: pointer events arrive far denser than the
-        // hand actually moves, and the jitter reads as jagged bands.
-        const last = prev[prev.length - 1];
-        if (
-          Math.hypot(p.x - last.x, p.y - last.y) < MIN_INK_SAMPLE_DIST
-        ) {
-          return prev;
-        }
-        return [...prev, p];
-      });
-    } else if (draftRect && rectStartRef.current) {
-      const p = pointerToNorm(e);
-      const s = rectStartRef.current;
-      setDraftRect({
-        x: Math.min(s.x, p.x),
-        y: Math.min(s.y, p.y),
-        w: Math.abs(p.x - s.x),
-        h: Math.abs(p.y - s.y),
-      });
+        // hand actually moves, and the jitter reads as jagged bands. The
+        // end of the stroke always counts.
+        const dist = Math.hypot(e.clientX - g.lastX, e.clientY - g.lastY);
+        if (last ? dist === 0 : dist < MIN_INK_SAMPLE_PX) return;
+        g.points.push(p);
+        g.lastX = e.clientX;
+        g.lastY = e.clientY;
+        break;
+      }
+      case "whiteout":
+        g.rect = {
+          x: Math.min(g.start.x, p.x),
+          y: Math.min(g.start.y, p.y),
+          w: Math.abs(p.x - g.start.x),
+          h: Math.abs(p.y - g.start.y),
+        };
+        break;
+      case "move":
+        g.dx = p.x - g.start.x;
+        g.dy = p.y - g.start.y;
+        break;
+      case "resize":
+        g.rect = (g.keepShape ? scaleBoxFromCorner : resizeRect)(
+          g.startRect,
+          g.handle,
+          p.x - g.startP.x,
+          p.y - g.startP.y
+        );
+        break;
+      case "textBox":
+        resizeTextBox(g, p);
+        return;
+      default:
+        return;
     }
+    drawLiveSoon();
+  };
+
+  // Moves and lifts of every gesture end up here: annotations and handles
+  // sit inside the stage, so their events bubble to it.
+  const onStagePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const g = gestureRef.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    // Browsers report one move per frame. A fast signature needs the
+    // positions in between as well, or its curves get corners.
+    const between =
+      g.kind === "ink" ? (e.nativeEvent.getCoalescedEvents?.() ?? []) : [];
+    for (const point of between) trackGesture(g, point, false);
+    trackGesture(g, e, false);
+  };
+
+  const onStagePointerCancel = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (gestureRef.current?.pointerId !== e.pointerId) return;
+    // The position of a cancel event means nothing, so it is not used.
+    cancelGesture({ keepInk: true });
   };
 
   const onStagePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (panDragRef.current) {
-      if (e.pointerId === panDragRef.current.pointerId) {
-        panDragRef.current = null;
-      }
-      return;
-    }
-    // Fingers lifting off a pinch must not place text or commit shapes.
-    if (suppressToolsRef.current) return;
-    if (tool === "text" && !draftStroke && !draftRect) {
-      // Only a genuine tap places a text box — a finger that dragged
-      // (scroll attempt, aborted pinch) must not drop text where it
-      // happened to lift.
-      const start = textTapStartRef.current;
-      textTapStartRef.current = null;
-      if (!start) return;
-      if (
-        Math.hypot(e.clientX - start.x, e.clientY - start.y) >
-        TEXT_TAP_MAX_MOVEMENT_PX
-      ) {
+    const g = gestureRef.current;
+    if (!g || g.pointerId !== e.pointerId) return;
+    trackGesture(g, e, true);
+    clearGesture();
+    const distance = Math.hypot(
+      e.clientX - g.from.clientX,
+      e.clientY - g.from.clientY
+    );
+    const isExactTap =
+      distance <=
+      (e.pointerType === "touch"
+        ? TAP_MAX_MOVEMENT_PX
+        : EXACT_TAP_MAX_MOVEMENT_PX);
+    switch (g.kind) {
+      case "pan": {
+        if (!isExactTap || !stage) return;
+        // Moving around without dragging: what is tapped goes to the middle.
+        const { zoom, panX, panY } = viewRef.current;
+        const middle = visibleMiddle();
+        setView({
+          zoom,
+          panX: clampPan(panX + middle.x - e.clientX, stage.w, zoom),
+          panY: clampPan(panY + middle.y - e.clientY, stage.h, zoom),
+        });
         return;
       }
-      const p = pointerToNorm(e);
-      setTextDraft({
-        id: genAnnotationId(),
-        isNew: true,
-        value: "",
-        ...displayPointToUpright(p, rotation),
-        size: textSize,
-        color,
-        angle: textAngleForRotation(rotation),
-      });
-      return;
-    }
-    if (draftStroke) {
-      setDraftStroke(null);
-      commit([
-        ...annotationsRef.current,
-        {
+      case "tap": {
+        // Only a genuine tap counts: a finger that dragged (scroll attempt)
+        // must not drop something where it happened to lift.
+        if (distance > TAP_MAX_MOVEMENT_PX) return;
+        if (tapTarget) {
+          finishWithTap(tapTarget, pointerToNorm(e));
+          return;
+        }
+        setTextDraft({
           id: genAnnotationId(),
-          kind: "ink",
-          points: draftStroke.map((p) =>
-            displayPointToUpright(p, rotation)
-          ),
-          width: inkWidth,
+          isNew: true,
+          value: "",
+          ...displayPointToUpright(pointerToNorm(e), rotation),
+          size: textSize,
           color,
-        },
-      ]);
-    } else if (draftRect) {
-      setDraftRect(null);
-      rectStartRef.current = null;
-      // Ignore accidental clicks that never dragged out an area.
-      if (draftRect.w > 0.005 && draftRect.h > 0.005) {
-        commit([
-          ...annotationsRef.current,
-          {
-            id: genAnnotationId(),
-            kind: "whiteout",
-            color: whiteoutColor,
-            ...displayRectToUpright(draftRect, rotation),
-          },
-        ]);
+          angle: textAngleForRotation(rotation),
+        });
+        return;
       }
+      case "ink":
+        commitInk(g.points);
+        return;
+      case "whiteout":
+        if (!isExactTap) {
+          addWhiteout(g.start, pointerToNorm(e));
+        } else if (tapTarget) {
+          finishWithTap(tapTarget, g.start);
+        } else {
+          setTapFor({ kind: "corner", start: g.start });
+          showToast("Now tap the opposite corner of the area to cover.");
+        }
+        return;
+      case "move":
+        if (isExactTap && tapTarget) finishWithTap(tapTarget, pointerToNorm(e));
+        else finishMove(g.id, g.dx, g.dy);
+        return;
+      case "resize":
+        if (isExactTap) {
+          setTapFor({ kind: "resize", id: g.id, handle: g.handle });
+          showToast("Now tap where this side or corner should go.");
+        } else {
+          finishResize(g.id, g.startRect, g.rect);
+        }
+        return;
+      case "textBox":
+        // Mouse resizes can steal focus from the textarea: hand it back
+        // so the user keeps typing.
+        textareaRef.current?.focus({ preventScroll: true });
+        return;
     }
   };
 
@@ -1477,12 +2038,13 @@ export function PageAnnotationEditor({
   /** Select `ann` and mirror its style into the toolbar controls. */
   const selectAnnotation = (ann: PageAnnotation) => {
     setSelectedId(ann.id);
+    setTapFor(null);
     if (ann.kind === "text") {
       setTextSize(ann.size);
       setColor(ann.color);
       if (!COLORS.some((c) => c.value === ann.color)) setCustomColor(ann.color);
     } else if (ann.kind === "ink") {
-      setInkWidth(ann.width);
+      setInkWidth(clampInkWidth(ann.width));
       setColor(ann.color);
       if (!COLORS.some((c) => c.value === ann.color)) setCustomColor(ann.color);
     } else {
@@ -1504,119 +2066,281 @@ export function PageAnnotationEditor({
     e: ReactPointerEvent<Element>,
     ann: PageAnnotation
   ) => {
-    if (tool !== "select") return;
+    if (tool !== "select" || e.button !== 0) return;
     if (suppressToolsRef.current) return;
+    // The tap says where another edit should go: the page takes it.
+    if (tapTarget && ann.id !== selectedIdRef.current) return;
     e.stopPropagation();
     commitTextDraftRef.current();
     if (selectedIdRef.current !== ann.id) {
       selectAnnotation(ann);
       return;
     }
-    capturePointer(e);
-    moveDragStartRef.current = pointerToNorm(e);
-    setMoveDrag({ id: ann.id, dx: 0, dy: 0 });
+    startGesture(e, {
+      kind: "move",
+      id: ann.id,
+      start: pointerToNorm(e),
+      dx: 0,
+      dy: 0,
+    });
   };
 
-  const onMoveDragMove = (e: ReactPointerEvent<Element>) => {
-    if (!moveDrag || !moveDragStartRef.current) return;
-    const p = pointerToNorm(e);
-    const s = moveDragStartRef.current;
-    setMoveDrag((d) => (d ? { ...d, dx: p.x - s.x, dy: p.y - s.y } : d));
+  /** Press on a stroke of the `InkLayer`. */
+  const onInkPointerDown = (e: ReactPointerEvent<SVGGElement>) => {
+    const id = (e.target as SVGElement).dataset.ink;
+    const ann = annotations.find((a) => a.id === id);
+    if (ann) onAnnotationPointerDown(e, ann);
   };
 
-  const onMoveDragUp = (ann: PageAnnotation) => {
-    if (!moveDrag || moveDrag.id !== ann.id) return;
-    const { dx, dy } = moveDrag;
-    setMoveDrag(null);
-    moveDragStartRef.current = null;
-    // Treat sub-3px-ish movement as a plain click (keep the selection).
-    if (Math.abs(dx) < 0.004 && Math.abs(dy) < 0.004) return;
-    const shift = (p: NormPoint): NormPoint => {
-      const disp = uprightPointToDisplay(p, rotation);
-      return displayPointToUpright(
-        { x: disp.x + dx, y: disp.y + dy },
-        rotation
-      );
-    };
-    let next: PageAnnotation;
-    if (ann.kind === "text") {
-      next = { ...ann, ...shift({ x: ann.x, y: ann.y }) };
-    } else if (ann.kind === "ink") {
-      next = { ...ann, points: ann.points.map(shift) };
-    } else {
-      const disp = uprightRectToDisplay(ann, rotation);
-      next = {
-        ...ann,
-        ...displayRectToUpright(
-          { ...disp, x: disp.x + dx, y: disp.y + dy },
-          rotation
-        ),
-      };
-    }
+  /**
+   * A part of the page in px on the screen. People zoom in to be exact, so
+   * what is too small to be meant depends on the zoom.
+   */
+  const pxOnScreen = (x: number, y: number) => ({
+    x: Math.abs(x) * (stage?.w ?? 0) * viewRef.current.zoom,
+    y: Math.abs(y) * (stage?.h ?? 0) * viewRef.current.zoom,
+  });
+
+  const finishMove = (id: string, dx: number, dy: number) => {
+    // The hand always shakes a little: a plain click, which keeps the selection.
+    const moved = pxOnScreen(dx, dy);
+    if (moved.x < 2 && moved.y < 2) return;
+    const ann = annotationsRef.current.find((a) => a.id === id);
+    if (!ann) return;
+    setTapFor(null);
+    const next = moveAnnotation(ann, dx, dy, rotation);
     commit(
       annotationsRef.current.map((a) => (a.id === ann.id ? next : a))
     );
   };
 
+  /** After a whiteout was added. The first time it also says what it doesn't do. */
+  const showCoverToast = (message: string) => {
+    const text = removeHidden ? message : withCoverHint(message);
+    if (text) showToast(text);
+  };
+
+  /** Cover the area between two corners, unless there is hardly any. */
+  const addWhiteout = (a: NormPoint, b: NormPoint) => {
+    const w = Math.abs(a.x - b.x);
+    const h = Math.abs(a.y - b.y);
+    const size = pxOnScreen(w, h);
+    if (size.x <= 3 || size.y <= 3) return;
+    setTapFor(null);
+    const rect = { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w, h };
+    commit([
+      ...annotationsRef.current,
+      {
+        id: genAnnotationId(),
+        kind: "whiteout",
+        color: whiteoutColor,
+        ...displayRectToUpright(rect, rotation),
+      },
+    ]);
+    showCoverToast("");
+  };
+
+  /** The second tap of an action that can also be done by dragging. */
+  const finishWithTap = (target: TapTarget, p: NormPoint) => {
+    if (target.kind === "corner") {
+      addWhiteout(target.start, p);
+      return;
+    }
+    const ann = annotationsRef.current.find((a) => a.id === target.id);
+    if (!ann) return;
+    if (target.kind === "move") {
+      const at = annotationPosition(ann, rotation);
+      finishMove(ann.id, p.x - at.x, p.y - at.y);
+    } else if (ann.kind !== "text") {
+      const box = displayBox(ann);
+      const { x, y } = RESIZE_HANDLES.find((h) => h.h === target.handle)!;
+      const by = [p.x - (box.x + x * box.w), p.y - (box.y + y * box.h)] as const;
+      const resize = ann.kind === "ink" ? scaleBoxFromCorner : resizeRect;
+      finishResize(ann.id, box, resize(box, target.handle, ...by));
+    }
+  };
+
   // -------------------------------------------------------------------------
-  // Whiteout resize (select tool) — 8 handles around the selected box
+  // The page without a mouse: Enter adds or selects, the arrow keys move
   // -------------------------------------------------------------------------
 
-  /** Live display-space rect of the whiteout being resized. */
-  const [whiteoutResizeRect, setWhiteoutResizeRect] =
-    useState<NormRect | null>(null);
-  const whiteoutResizeRef = useRef<{
-    id: string;
-    handle: ResizeHandle;
-    start: NormRect;
-    startP: NormPoint;
-  } | null>(null);
+  /** Whether Shift was down with the last arrow key. It may be let go first. */
+  const isResizingRef = useRef(false);
 
-  const onWhiteoutHandleDown = (
+  /** Bring an edit back into sight when the page is zoomed in. */
+  const showEdit = (ann: PageAnnotation) => {
+    if (!stage || !containerSize) return;
+    const at = annotationPosition(ann, rotation);
+    setView((v) => viewShowing(at, v, stage, containerSize));
+  };
+
+  const addOrSelectWithEnter = () => {
+    // A text box may still be open: it stays so while the toolbar is used.
+    commitTextDraftRef.current();
+    const part = partInView();
+    if (!part) return;
+    if (tool === "text") {
+      const id = genAnnotationId();
+      keyboardDraftIdRef.current = id;
+      setTextDraft({
+        id,
+        isNew: true,
+        value: "",
+        ...displayPointToUpright(
+          { x: part.x + part.w * 0.3, y: part.y + part.h * 0.45 },
+          rotation
+        ),
+        size: textSize,
+        color,
+        angle: textAngleForRotation(rotation),
+      });
+    } else if (tool === "whiteout") {
+      const ann: WhiteoutAnnotation = {
+        id: genAnnotationId(),
+        kind: "whiteout",
+        color: whiteoutColor,
+        ...displayRectToUpright(
+          {
+            x: part.x + part.w * 0.35,
+            y: part.y + part.h * 0.45,
+            w: part.w * 0.3,
+            h: part.h * 0.05,
+          },
+          rotation
+        ),
+      };
+      commit([...annotationsRef.current, ann]);
+      setTool("select");
+      setSelectedId(ann.id);
+      showCoverToast(
+        "Whiteout added. The arrow keys move it, and with Shift they resize it."
+      );
+    } else if (tool === "select") {
+      const all = annotationsRef.current;
+      if (all.length === 0) {
+        showToast("There is nothing to select on this page yet.");
+        return;
+      }
+      const last = all.findIndex((a) => a.id === selectedIdRef.current);
+      const index = (last + 1) % all.length;
+      selectAnnotation(all[index]);
+      showEdit(all[index]);
+      showToast(selectionMessage(all, index, rotation));
+    } else if (tool === "draw") {
+      showToast(KEYBOARD_HINTS.draw);
+    }
+  };
+
+  /** Box of an edit in display space. */
+  const displayBox = (ann: WhiteoutAnnotation | InkAnnotation): NormRect =>
+    ann.kind === "ink"
+      ? inkDisplayBox(ann, rotation, layoutW, layoutH)
+      : uprightRectToDisplay(ann, rotation);
+
+  const onStageKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    // The open text box is inside the page and has keys of its own.
+    if (e.target !== e.currentTarget) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (gestureRef.current || eyedropper || !layout) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      if (!e.repeat) addOrSelectWithEnter();
+      return;
+    }
+    const arrow = ARROW_KEYS[e.key];
+    if (tool === "pan") {
+      const factor = { "+": ZOOM_STEP, "=": ZOOM_STEP, "-": 1 / ZOOM_STEP }[e.key];
+      if (!arrow && !factor) return;
+      e.preventDefault();
+      if (arrow) panBy(arrow.x * PAN_STEP, arrow.y * PAN_STEP);
+      if (factor) zoomBy(factor);
+      return;
+    }
+    if (arrow) commitTextDraftRef.current(); // or its old place would win
+    const ann = annotationsRef.current.find((a) => a.id === selectedId);
+    if (!arrow || !ann) return;
+    e.preventDefault();
+    setTapFor(null);
+    isResizingRef.current = e.shiftKey;
+    const stepSize = ARROW_STEP / view.zoom; // the same on the screen
+    let next: PageAnnotation;
+    if (!e.shiftKey) {
+      const from = annotationPosition(ann, rotation);
+      const dx = stepInsidePage(from.x, arrow.x * stepSize);
+      const dy = stepInsidePage(from.y, arrow.y * stepSize);
+      if (dx === 0 && dy === 0) return;
+      next = moveAnnotation(ann, dx, dy, rotation);
+    } else if (ann.kind === "whiteout") {
+      const rect = resizeInsidePage(uprightRectToDisplay(ann, rotation), {
+        x: arrow.x * stepSize,
+        y: arrow.y * stepSize,
+      });
+      if (!rect) return; // nothing to undo
+      next = { ...ann, ...displayRectToUpright(rect, rotation) };
+    } else if (ann.kind === "ink") {
+      const from = displayBox(ann);
+      const to = scaleBoxBy(from, (arrow.x + arrow.y) * stepSize);
+      if (!to) return; // nothing to undo
+      next = scaleInk(ann, rotation, from, to);
+    } else {
+      return;
+    }
+    showEdit(next);
+    // One undo step for as long as the key is held down.
+    pushRestyle(
+      annotationsRef.current.map((a) => (a.id === ann.id ? next : a)),
+      { commit: false }
+    );
+  };
+
+  const onStageKeyUp = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.target !== e.currentTarget || !ARROW_KEYS[e.key]) return;
+    settlePreview();
+    const ann = annotationsRef.current.find((a) => a.id === selectedId);
+    if (!ann) return;
+    // The middle hardly moves when the size changes, so that is said instead.
+    say(
+      isResizingRef.current && ann.kind !== "text"
+        ? sizeMessage(displayBox(ann), 0)
+        : placeMessage(ann, rotation)
+    );
+  };
+
+  // -------------------------------------------------------------------------
+  // Resize (select tool): 8 handles around a whiteout, 4 around ink
+  // -------------------------------------------------------------------------
+
+  const onResizeHandleDown = (
     e: ReactPointerEvent<Element>,
-    ann: WhiteoutAnnotation,
+    ann: WhiteoutAnnotation | InkAnnotation,
     handle: ResizeHandle
   ) => {
-    if (suppressToolsRef.current) return;
+    if (suppressToolsRef.current || e.button !== 0) return;
     e.stopPropagation();
-    capturePointer(e);
-    const start = uprightRectToDisplay(ann, rotation);
-    whiteoutResizeRef.current = {
+    const startRect = displayBox(ann);
+    startGesture(e, {
+      kind: "resize",
       id: ann.id,
       handle,
-      start,
       startP: pointerToNorm(e),
-    };
-    setWhiteoutResizeRect(start);
+      startRect,
+      rect: startRect,
+      keepShape: ann.kind === "ink",
+    });
   };
 
-  const onWhiteoutHandleMove = (e: ReactPointerEvent<Element>) => {
-    const rs = whiteoutResizeRef.current;
-    if (!rs) return;
-    const p = pointerToNorm(e);
-    setWhiteoutResizeRect(
-      resizeRect(rs.start, rs.handle, p.x - rs.startP.x, p.y - rs.startP.y)
-    );
-  };
-
-  const onWhiteoutHandleUp = (e: ReactPointerEvent<Element>) => {
-    const rs = whiteoutResizeRef.current;
-    if (!rs) return;
-    whiteoutResizeRef.current = null;
-    setWhiteoutResizeRect(null);
-    const p = pointerToNorm(e);
-    const dx = p.x - rs.startP.x;
-    const dy = p.y - rs.startP.y;
+  const finishResize = (id: string, from: NormRect, to: NormRect) => {
     // A tap that never dragged must not burn an undo entry.
-    if (Math.abs(dx) < 0.002 && Math.abs(dy) < 0.002) return;
-    const rect = displayRectToUpright(
-      resizeRect(rs.start, rs.handle, dx, dy),
-      rotation
-    );
+    const changed = pxOnScreen(to.w - from.w, to.h - from.h);
+    if (changed.x < 1 && changed.y < 1) return;
+    setTapFor(null);
+    const rect = displayRectToUpright(to, rotation);
     commit(
-      annotationsRef.current.map((a) =>
-        a.id === rs.id && a.kind === "whiteout" ? { ...a, ...rect } : a
-      )
+      annotationsRef.current.map((a) => {
+        if (a.id !== id) return a;
+        if (a.kind === "whiteout") return { ...a, ...rect };
+        return a.kind === "ink" ? scaleInk(a, rotation, from, to) : a;
+      })
     );
   };
 
@@ -1626,45 +2350,35 @@ export function PageAnnotationEditor({
   // The handles resize the editing box (px, stored zoom-safe as layout
   // fractions); north/west handles also move the text anchor so the
   // opposite edge stays put, like any standard resize. The box itself is
-  // draft-only — committed text has no box and never wraps.
+  // draft-only: of it only the line breaks stay (`wrapText`).
   // -------------------------------------------------------------------------
-
-  const draftResizeRef = useRef<{
-    handle: ResizeHandle;
-    startP: NormPoint;
-    /** Draft anchor (upright space) when the drag started. */
-    startX: number;
-    startY: number;
-    /** Textarea px size when the drag started. */
-    startW: number;
-    startH: number;
-  } | null>(null);
 
   const onDraftHandleDown = (
     e: ReactPointerEvent<Element>,
     handle: ResizeHandle
   ) => {
-    const draft = textDraftRef.current;
     const ta = textareaRef.current;
-    if (!draft || !ta || suppressToolsRef.current) return;
+    if (!textDraft || !ta || suppressToolsRef.current || e.button !== 0) {
+      return;
+    }
     e.stopPropagation();
-    capturePointer(e);
-    draftResizeRef.current = {
+    startGesture(e, {
+      kind: "textBox",
       handle,
       startP: pointerToNorm(e),
-      startX: draft.x,
-      startY: draft.y,
+      startDraft: textDraft,
       startW: ta.offsetWidth,
       startH: ta.offsetHeight,
-    };
+    });
   };
 
-  const onDraftHandleMove = (e: ReactPointerEvent<Element>) => {
-    const rs = draftResizeRef.current;
-    if (!rs || !layout) return;
-    const draft = textDraftRef.current;
-    if (!draft) return;
-    const p = pointerToNorm(e);
+  const resizeTextBox = (
+    rs: Extract<Gesture, { kind: "textBox" }>,
+    p: NormPoint
+  ) => {
+    // A mere click on a handle must not fix the size of the box.
+    if (!layout || (p.x === rs.startP.x && p.y === rs.startP.y)) return;
+    const draft = rs.startDraft;
     const angle = displayTextAngle(draft.angle, rotation);
     // Pointer delta in px, rotated into the (possibly rotated) box's
     // local axes so "east" always means the box's own right edge.
@@ -1689,7 +2403,7 @@ export function PageAnnotationEditor({
     };
     const anchorDisp = rotateDelta(anchorLocal.dx, anchorLocal.dy, angle);
     const startDisp = uprightPointToDisplay(
-      { x: rs.startX, y: rs.startY },
+      { x: draft.x, y: draft.y },
       rotation
     );
     const anchor = displayPointToUpright(
@@ -1712,12 +2426,34 @@ export function PageAnnotationEditor({
     );
   };
 
-  const onDraftHandleUp = () => {
-    if (!draftResizeRef.current) return;
-    draftResizeRef.current = null;
-    // Mouse resizes can steal focus from the textarea — hand it back so
-    // the user keeps typing (and blur-commit stays suppressed meanwhile).
-    textareaRef.current?.focus();
+  // Open box: focus it without letting the browser scroll it into view
+  // (that would shift the page), and follow its size for the handles.
+  const [draftBox, setDraftBox] = useState({ w: 0, h: 0 });
+  const draftId = textDraft?.id ?? null;
+  useLayoutEffect(() => {
+    const ta = textareaRef.current;
+    if (!draftId || !ta) return;
+    ta.focus({ preventScroll: true });
+    const update = () =>
+      setDraftBox({ w: ta.offsetWidth, h: ta.offsetHeight });
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(ta);
+    return () => ro.disconnect();
+  }, [draftId]);
+
+  /**
+   * Pressing a toolbar button must not take the focus from an open text
+   * box. Safari does not focus buttons, so its blur event would not even
+   * tell that the click was in the toolbar, and the box would close.
+   */
+  const onToolbarMouseDown = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (
+      document.activeElement === textareaRef.current &&
+      (e.target as Element).closest("button, label")
+    ) {
+      e.preventDefault();
+    }
   };
 
   /** Reopen a committed text annotation for typing (draft mode). */
@@ -1745,48 +2481,84 @@ export function PageAnnotationEditor({
   // the editor is open.
   // -------------------------------------------------------------------------
 
+  /** Take back a first tap or the eyedropper. False if there is none. */
+  const disarm = useEffectEvent(() => {
+    if (!eyedropper && !tapTarget) return false;
+    setEyedropper(null);
+    setTapFor(null);
+    return true;
+  });
+
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
+      // Escape or Enter that belongs to an input method (Japanese, Pinyin).
+      if (e.isComposing) return;
+      const target = e.target;
+      // Sliders and color pickers are inputs too, but nobody types there.
       const typing =
-        target?.tagName === "TEXTAREA" || target?.tagName === "INPUT";
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLInputElement && target.type === "text");
 
       if (e.key === "Escape") {
         e.preventDefault();
-        // Innermost layer first: help overlay, then an open text draft,
-        // then the editor itself.
+        // Innermost layer first: help overlay, then an open text draft, then
+        // what waits for a tap, then the editor itself.
         if (showHelpRef.current) setShowHelp(false);
-        else if (textDraftRef.current) commitTextDraftRef.current();
-        else handleClose();
+        else if (textDraftRef.current) {
+          const { id, value } = textDraftRef.current;
+          const isFromKeyboard = keyboardDraftIdRef.current === id;
+          // First the page gets the focus, or it would be gone with the box.
+          stageRef.current?.focus({ preventScroll: true });
+          commitTextDraftRef.current();
+          if (isFromKeyboard && value.trim()) {
+            setTool("select");
+            setEyedropper(null); // it would take the arrow keys
+            setSelectedId(id);
+            showToast("Text added. The arrow keys move it.");
+          }
+        } else if (!disarm()) handleClose();
         return;
       }
       if (typing) return;
 
+      // The controls of the selected edit are about to go. The page gets the
+      // focus before it is lost with them.
+      const keepFocus = () => {
+        if (!selectedIdRef.current) return;
+        if (!optionsRowRef.current?.contains(document.activeElement)) return;
+        stageRef.current?.focus({ preventScroll: true });
+      };
+
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
+        keepFocus();
         if (e.shiftKey) localRedo();
         else localUndo();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
+        keepFocus();
         localRedo();
         return;
       }
       if (e.key === "Delete" || e.key === "Backspace") {
         e.preventDefault();
+        keepFocus();
         deleteSelected();
       }
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [handleClose, localUndo, localRedo, deleteSelected]);
+  }, [handleClose, localUndo, localRedo, deleteSelected, showToast]);
 
   // -------------------------------------------------------------------------
   // Render helpers
   // -------------------------------------------------------------------------
 
-  const stageCursor = eyedropper
+  const moveDrag = live?.kind === "move" ? live : null;
+
+  const stageCursor = eyedropper || tapTarget
     ? "crosshair"
     : tool === "draw" || tool === "whiteout"
       ? "crosshair"
@@ -1809,29 +2581,116 @@ export function PageAnnotationEditor({
       fontSize: Math.max(1, ann.size * layoutMinDim),
       lineHeight: TEXT_LINE_HEIGHT,
       fontFamily: ANNOTATION_FONT_FAMILY,
-      transform: `rotate(${displayTextAngle(ann.angle, rotation)}deg)`,
+      fontKerning: "none",
+      transform: `rotate(${displayTextAngle(ann.angle, rotation)}deg) translateY(${textShift}em)`,
       transformOrigin: "top left",
       whiteSpace: "pre",
     };
   };
 
-  const svgPath = (points: NormPoint[]): string => {
-    if (!layout) return "";
-    return inkSvgPath(points, layout.w, layout.h);
-  };
-
   const textAnnotations = annotations.filter(
     (a): a is TextAnnotation => a.kind === "text"
   );
+  const whiteoutAnnotations = annotations.filter(
+    (a): a is WhiteoutAnnotation => a.kind === "whiteout"
+  );
+  const inkAnnotations = annotations.filter(
+    (a): a is InkAnnotation => a.kind === "ink"
+  );
+  /**
+   * The live move or resize, only when it is a stroke that changes. It looks
+   * in `annotations`: with `inkAnnotations` the compiler would make that list
+   * anew for every move of a gesture, and the saved strokes with it.
+   */
+  const movingInk = live ? inkTransform(live) : null;
+  const inkChange = annotations.some(
+    (a) => a.kind === "ink" && a.id === movingInk?.id
+  )
+    ? movingInk
+    : null;
+
+  // Built outside the big JSX block below, so that the compiler can keep the
+  // element while a gesture redraws everything around it. It takes plain
+  // numbers because the `layout` object is new on every render.
+  const inkLayer = (
+    <InkLayer
+      strokes={inkAnnotations}
+      rotation={rotation}
+      w={layoutW}
+      h={layoutH}
+      selectedId={selectedId}
+      selectable={tool === "select" && !eyedropper}
+      hitWidth={coarsePointer ? INK_HIT_PX.coarse : INK_HIT_PX.fine}
+      moving={inkChange}
+    />
+  );
+
+  /** What gets resize handles, if anything. */
+  const resizable = selectedWhiteoutAnnotation ?? selectedInkAnnotation;
+  const resizableBox =
+    tool === "select" && !eyedropper && resizable && !moveDrag
+      ? live?.kind === "resize"
+        ? live.rect
+        : displayBox(resizable)
+      : null;
+  // The handle in use stays, however small the ink gets: without it the end
+  // of the drag could be missed.
+  const hasHandles =
+    resizableBox !== null &&
+    (selectedWhiteoutAnnotation !== null ||
+      live?.kind === "resize" ||
+      Math.max(resizableBox.w * layoutW, resizableBox.h * layoutH) >=
+        MIN_EDGE_HANDLE_SIDE_PX);
+
+  const draftDisplay = textDraft
+    ? uprightPointToDisplay({ x: textDraft.x, y: textDraft.y }, rotation)
+    : null;
+  const draftAngle = textDraft
+    ? displayTextAngle(textDraft.angle, rotation)
+    : 0;
+  /** Widest the text box may get before it leaves the page. */
+  const draftRoom =
+    draftDisplay && layout
+      ? textBoxRoom(draftDisplay, draftAngle, layout.w, layout.h)
+      : 0;
+  // The box grows with the text. Up to the edge of the page, or its own size
+  // once the handles were used, it breaks no line.
+  const draftFontPx = Math.max(1, (textDraft?.size ?? 0) * layoutMinDim);
+  const draftLine = (line: string) => textWidth(line, draftFontPx);
+  const draftText = textDraft?.value || TEXT_BOX_PLACEHOLDER;
+  const widestLine = draftText
+    .split("\n")
+    .reduce((widest, line) => Math.max(widest, draftLine(line)), 160);
+  const draftWidth =
+    textDraft?.boxW == null
+      ? // 2: the cursor, and widths are rounded.
+        Math.min(draftRoom, Math.ceil(widestLine) + 2 * TEXT_BOX_EDGE.x + 2)
+      : textDraft.boxW * layoutW;
+  const draftRows = wrapText(
+    draftText,
+    draftWidth - 2 * TEXT_BOX_EDGE.x,
+    draftLine
+  ).split("\n").length;
+  /** From the anchor to the edge of the page, in the direction of the lines. */
+  const draftRoomBelow = draftDisplay
+    ? textBoxRoom(
+        draftDisplay,
+        ((draftAngle + 90) % 360) as TextAnnotation["angle"],
+        layoutW,
+        layoutH
+      )
+    : 0;
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={`Edit page ${pageNumber}`}
       // Fixed overlays don't inherit the body's safe-area padding (see
       // globals.css), so pad against the notch / home indicator here too.
-      className="fixed inset-0 z-50 flex flex-col bg-neutral-100 dark:bg-neutral-950 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
+      className="outline-none fixed inset-0 z-50 flex flex-col overflow-y-auto overscroll-contain bg-neutral-100 dark:bg-neutral-950 pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)]"
     >
       {/*
         Top bar, two rows so controls never jump when the tool changes:
@@ -1841,47 +2700,52 @@ export function PageAnnotationEditor({
       */}
       <div
         ref={toolbarRef}
+        onMouseDown={onToolbarMouseDown}
         className="shrink-0 border-b border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-3 sm:px-4 py-2 flex flex-col gap-2"
       >
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
         <button
           type="button"
           onClick={handleClose}
-          className="px-3 h-9 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center gap-1.5"
-          aria-label="Close editor"
-          title="Back to all pages — changes are saved automatically (Esc)"
+          className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 inline-flex items-center gap-1.5"
+          aria-label="Done"
+          title="Back to all pages (Esc). Your changes are kept."
         >
           <BackIcon />
           Done
         </button>
-        <div className="min-w-0 flex flex-col">
+        {/* Takes what is left: the tools must not wrap for it, which would
+            take a third of the page on a phone held sideways. */}
+        <div className="min-w-0 sm:min-w-14 flex flex-1 flex-col">
           <span className="text-sm font-medium text-neutral-900 dark:text-neutral-100 truncate">
             Page {pageNumber}
           </span>
           <span className="text-[11px] text-neutral-500 dark:text-neutral-400 truncate">
-            Changes save automatically
+            {isNativePlatform() ? "Kept while the app is open" : "Kept in this tab"}
+            <span className="max-lg:hidden">. Download the PDF to save it.</span>
           </span>
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap sm:ml-auto">
+        {/* On phones the tools get a row of their own, below the rest. */}
+        <div className="contents sm:flex items-center gap-2 sm:ml-auto">
           <div
             role="group"
             aria-label="Editing tool"
-            className="flex items-stretch h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
+            className="max-sm:order-1 flex items-stretch h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
           >
             <ToolButton
               active={tool === "select"}
               onClick={() => switchTool("select")}
               label="Select tool"
-              title="Select — tap an edit to select it, then drag to move; drag the handles to resize a whiteout; double-click text to edit"
+              title="Select: tap an edit to select it, then drag to move; drag the handles to resize a whiteout or drawing; double-click text to edit"
             >
               <CursorIcon />
             </ToolButton>
             <ToolButton
               active={tool === "pan"}
               onClick={() => switchTool("pan")}
-              label="Pan tool"
-              title="Pan — drag to move around the page while zoomed in"
+              label="Move tool"
+              title="Move around the page while zoomed in"
             >
               <HandIcon />
             </ToolButton>
@@ -1914,13 +2778,14 @@ export function PageAnnotationEditor({
           <div
             role="group"
             aria-label="Edit history"
-            className="flex items-stretch h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
+            className="max-sm:order-1 flex items-stretch h-9 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
           >
             <button
               type="button"
               onClick={localUndo}
-              disabled={history.past.length === 0}
-              className="px-2 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              // Not `disabled`: the last step must not take the focus away.
+              aria-disabled={history.past.length === 0 && !textDraft?.value.trim()}
+              className="px-2 pointer-coarse:px-3 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
               aria-label="Undo edit"
               title="Undo edit (Cmd/Ctrl+Z)"
             >
@@ -1930,8 +2795,8 @@ export function PageAnnotationEditor({
             <button
               type="button"
               onClick={localRedo}
-              disabled={history.future.length === 0}
-              className="px-2 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              aria-disabled={history.future.length === 0}
+              className="px-2 pointer-coarse:px-3 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
               aria-label="Redo edit"
               title="Redo edit (Cmd/Ctrl+Shift+Z)"
             >
@@ -1941,19 +2806,19 @@ export function PageAnnotationEditor({
 
           <button
             type="button"
-            onClick={clearAllEdits}
+            onClick={() => andKeepFocus(clearAllEdits)}
             disabled={annotations.length === 0 && !textDraft}
-            className="px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
-            aria-label="Clear all edits on this page"
+            className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
+            aria-label="Clear edits"
             title="Remove every edit from this page"
           >
-            Clear edits
+            Clear<span className="max-md:hidden"> edits</span>
           </button>
 
           <button
             type="button"
             onClick={() => setShowHelp(true)}
-            className="h-9 w-9 rounded-md text-sm font-semibold border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="h-9 w-9 pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-sm font-semibold border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
             aria-label="Editor help"
             title="What each tool does and how to use it"
           >
@@ -1967,7 +2832,22 @@ export function PageAnnotationEditor({
           selected annotation (palette + slider + buttons) used to wrap to
           extra lines, growing the toolbar and visibly shoving the stage
           every time something was selected or deselected. */}
-      <div className="flex items-center gap-2 h-9 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div
+        ref={optionsRowRef}
+        className="flex items-center gap-2 h-9 pointer-coarse:h-11 overflow-x-auto overflow-y-hidden whitespace-nowrap [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      >
+        {/* First in the row: the rest scrolls out of view on phones. */}
+        {tool === "draw" && (
+          <button
+            type="button"
+            onClick={() => setSignaturePadOpen(true)}
+            disabled={!layout}
+            className={`${OPTION_BUTTON} disabled:opacity-40 disabled:cursor-not-allowed`}
+            title="Sign on a large area, then place the signature on this page"
+          >
+            New signature
+          </button>
+        )}
         {(tool === "text" ||
           tool === "draw" ||
           (tool === "select" &&
@@ -2018,7 +2898,7 @@ export function PageAnnotationEditor({
             presets={INK_WIDTHS}
             min={INK_WIDTH_MIN}
             max={INK_WIDTH_MAX}
-            value={selectedInkAnnotation?.width ?? inkWidth}
+            value={clampInkWidth(selectedInkAnnotation?.width ?? inkWidth)}
             onPreview={(w) => applyInkWidth(w, { commit: false })}
             onCommit={(w) => applyInkWidth(w, { commit: true })}
           />
@@ -2027,12 +2907,47 @@ export function PageAnnotationEditor({
         {tool === "draw" && savedSignature && (
           <button
             type="button"
-            onClick={insertSignature}
-            className="shrink-0 px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-            aria-label="Insert saved signature"
+            onClick={() => {
+              insertSignature(savedSignature);
+              // From there the arrow keys move it.
+              stageRef.current?.focus({ preventScroll: true });
+            }}
+            className={OPTION_BUTTON}
+            aria-label="Insert signature"
             title="Stamp your saved signature onto this page, then drag it into place"
           >
             Insert signature
+          </button>
+        )}
+        {tool === "draw" && savedSignature && (
+          <button
+            type="button"
+            onClick={() => andKeepFocus(() => showToast(forgetSignature()))}
+            className={OPTION_BUTTON}
+            aria-label="Forget signature"
+            title="Remove your saved signature from this device"
+          >
+            Forget signature
+          </button>
+        )}
+
+        {tool === "select" && selectedId && !textDraft && (
+          <button
+            type="button"
+            onClick={() => {
+              const isOn = tapTarget?.kind === "move";
+              setTapFor(isOn ? null : { kind: "move", id: selectedId });
+              if (!isOn) showToast("Now tap where it should go.");
+            }}
+            aria-pressed={tapTarget?.kind === "move"}
+            className={
+              tapTarget?.kind === "move"
+                ? "shrink-0 px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border bg-blue-600 border-blue-600 text-white"
+                : OPTION_BUTTON
+            }
+            title="Move it without dragging: press this, then tap where it should go"
+          >
+            Tap to place
           </button>
         )}
 
@@ -2040,11 +2955,12 @@ export function PageAnnotationEditor({
           <button
             type="button"
             onClick={saveSelectedAsSignature}
-            className="shrink-0 px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-            aria-label="Save selected stroke as signature"
+            className={OPTION_BUTTON}
             title="Remember this stroke as your signature — reuse it on any page via the Draw tool"
           >
-            {signatureJustSaved ? "Saved ✓" : "Save as signature"}
+            <span aria-live="polite">
+              {signatureJustSaved ? "Saved ✓" : "Save as signature"}
+            </span>
           </button>
         )}
 
@@ -2052,8 +2968,8 @@ export function PageAnnotationEditor({
           <button
             type="button"
             onClick={() => startTextEdit(selectedTextAnnotation)}
-            className="shrink-0 px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-            aria-label="Edit selected text"
+            className={OPTION_BUTTON}
+            aria-label="Edit text"
             title="Edit the selected text (or double-tap it)"
           >
             Edit text
@@ -2063,8 +2979,8 @@ export function PageAnnotationEditor({
         {selectedId && (
           <button
             type="button"
-            onClick={deleteSelected}
-            className="shrink-0 px-3 h-9 rounded-md text-sm border border-red-200 dark:border-red-900/60 bg-white dark:bg-neutral-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
+            onClick={() => andKeepFocus(deleteSelected)}
+            className="shrink-0 px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border border-red-200 dark:border-red-900/60 bg-white dark:bg-neutral-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
             aria-label="Delete selected annotation"
             title="Delete the selected edit (Delete)"
           >
@@ -2108,12 +3024,30 @@ export function PageAnnotationEditor({
           )}
         {tool === "whiteout" && (
           <span className="shrink-0 text-xs text-neutral-500 dark:text-neutral-400">
-            Drag a box to cover content (hides it visually only).
+            Drag a box to cover content. To remove it from the file, see Options.
           </span>
         )}
+        {tool === "pan" &&
+          [
+            { label: "Zoom out", sign: "\u2212", factor: 1 / ZOOM_STEP, isLast: view.zoom <= 1 },
+            { label: "Zoom in", sign: "+", factor: ZOOM_STEP, isLast: view.zoom >= maxZoom },
+          ].map((b) => (
+            <button
+              key={b.label}
+              type="button"
+              onClick={() => zoomBy(b.factor)}
+              // Not `disabled`: the last step must not take the focus away.
+              aria-disabled={b.isLast}
+              aria-label={b.label}
+              title={b.label}
+              className="shrink-0 w-11 h-9 pointer-coarse:h-11 rounded-md text-lg leading-none border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
+            >
+              {b.sign}
+            </button>
+          ))}
         {tool === "pan" && (
           <span className="shrink-0 text-xs text-neutral-500 dark:text-neutral-400">
-            Drag to move around — pinch or ctrl+scroll to zoom.
+            Drag to move around, or tap what should be in the middle.
           </span>
         )}
       </div>
@@ -2121,17 +3055,21 @@ export function PageAnnotationEditor({
 
       {/* Stage area. `touch-none` + the capture handlers implement
           pinch-to-zoom for every finger inside the container, even ones
-          that land outside the page itself. */}
+          that land outside the page itself.
+          On a very low screen (a phone on its side, a window at 400%) the
+          tools take most of the height. The page then keeps 60 percent of it
+          and the editor scrolls: with the wheel, or a finger on the tools,
+          some of which always stay in sight. */}
       <div
         ref={containerRef}
-        className="relative flex-1 min-h-0 flex items-center justify-center p-4 sm:p-6 overflow-hidden touch-none"
+        className="group/area relative flex-1 min-h-[60%] flex items-center justify-center p-4 sm:p-6 overflow-clip touch-none"
         onPointerDownCapture={onContainerPointerDownCapture}
         onPointerMoveCapture={onContainerPointerMoveCapture}
         onPointerUpCapture={onContainerPointerEndCapture}
         onPointerCancelCapture={onContainerPointerEndCapture}
       >
         {loadError && (
-          <div role="alert" className="text-sm text-red-600 dark:text-red-400">
+          <div role="alert" className="text-sm text-red-700 dark:text-red-400">
             {loadError}
           </div>
         )}
@@ -2139,7 +3077,7 @@ export function PageAnnotationEditor({
           <div
             role="status"
             aria-live="polite"
-            className="text-sm text-neutral-500 dark:text-neutral-400"
+            className="text-sm text-neutral-600 dark:text-neutral-400"
           >
             Rendering page…
           </div>
@@ -2158,11 +3096,17 @@ export function PageAnnotationEditor({
             ref={stageRef}
             role="application"
             aria-label="Annotation area"
-            className="relative bg-white shadow-2xl touch-none select-none overflow-hidden"
+            aria-describedby="page-keyboard-hint"
+            tabIndex={0}
+            onKeyDown={onStageKeyDown}
+            onKeyUp={onStageKeyUp}
+            onBlur={settlePreview}
+            className="relative bg-white shadow-2xl touch-none select-none overflow-clip outline-none"
             style={{ width: layout.w, height: layout.h, cursor: stageCursor }}
             onPointerDown={onStagePointerDown}
             onPointerMove={onStagePointerMove}
             onPointerUp={onStagePointerUp}
+            onPointerCancel={onStagePointerCancel}
           >
             {/* eslint-disable-next-line @next/next/no-img-element */}
             <img
@@ -2195,7 +3139,9 @@ export function PageAnnotationEditor({
               />
             )}
 
-            {/* Whiteout + ink live in SVG; clickable only with Select. */}
+            {/* Whiteout + ink live in SVG; clickable only with Select.
+                Whiteouts come first, as in the thumbnail and the export:
+                ink always stays on top of them. */}
             <svg
               className="absolute inset-0 h-full w-full"
               viewBox={`0 0 ${layout.w} ${layout.h}`}
@@ -2204,109 +3150,75 @@ export function PageAnnotationEditor({
               }}
               aria-hidden
             >
-              {annotations.map((a) => {
-                if (a.kind === "whiteout") {
-                  // Live rect: resize preview wins, then any move drag.
-                  const base =
-                    whiteoutResizeRect && selectedId === a.id
-                      ? whiteoutResizeRect
-                      : uprightRectToDisplay(a, rotation);
-                  const drag =
-                    moveDrag && moveDrag.id === a.id ? moveDrag : null;
-                  const r = drag
-                    ? { ...base, x: base.x + drag.dx, y: base.y + drag.dy }
-                    : base;
-                  return (
-                    <rect
-                      key={a.id}
-                      x={r.x * layout.w}
-                      y={r.y * layout.h}
-                      width={r.w * layout.w}
-                      height={r.h * layout.h}
-                      fill={a.color ?? "#ffffff"}
-                      stroke={
-                        selectedId === a.id ? "#2563eb" : "#d4d4d4"
-                      }
-                      strokeDasharray={selectedId === a.id ? "" : "4 3"}
-                      strokeWidth={selectedId === a.id ? 2 : 1}
-                      style={{
-                        // An armed eyedropper must sample through the
-                        // annotation to the page underneath.
-                        pointerEvents:
-                          tool === "select" && !eyedropper ? "auto" : "none",
-                        cursor:
-                          tool === "select"
-                            ? selectedId === a.id
-                              ? "move"
-                              : "pointer"
-                            : undefined,
-                      }}
-                      onPointerDown={(e) => onAnnotationPointerDown(e, a)}
-                      onPointerMove={onMoveDragMove}
-                      onPointerUp={() => onMoveDragUp(a)}
-                    />
-                  );
-                }
-                if (a.kind === "ink") {
-                  const pts = a.points.map((p) =>
-                    uprightPointToDisplay(p, rotation)
-                  );
-                  const strokePx = Math.max(1, a.width * layoutMinDim);
-                  const drag =
-                    moveDrag && moveDrag.id === a.id ? moveDrag : null;
-                  return (
-                    <g
-                      key={a.id}
-                      transform={
-                        drag
-                          ? `translate(${drag.dx * layout.w} ${drag.dy * layout.h})`
-                          : undefined
-                      }
-                    >
-                      {selectedId === a.id && (
-                        <path
-                          d={svgPath(pts)}
-                          fill="none"
-                          stroke="#60a5fa"
-                          strokeOpacity={0.5}
-                          strokeWidth={strokePx + 6}
-                          strokeLinecap="round"
-                          strokeLinejoin="round"
-                        />
-                      )}
-                      <path
-                        d={svgPath(pts)}
-                        fill="none"
-                        stroke={a.color}
-                        strokeWidth={strokePx}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        style={{
-                          pointerEvents:
-                            tool === "select" && !eyedropper
-                              ? "stroke"
-                              : "none",
-                          cursor:
-                            tool === "select"
-                              ? selectedId === a.id
-                                ? "move"
-                                : "pointer"
-                              : undefined,
-                        }}
-                        onPointerDown={(e) => onAnnotationPointerDown(e, a)}
-                        onPointerMove={onMoveDragMove}
-                        onPointerUp={() => onMoveDragUp(a)}
-                      />
-                    </g>
-                  );
-                }
-                return null;
+              {whiteoutAnnotations.map((a) => {
+                // Live rect: resize preview wins, then any move drag.
+                const base =
+                  live?.kind === "resize" && live.id === a.id
+                    ? live.rect
+                    : uprightRectToDisplay(a, rotation);
+                const drag =
+                  moveDrag && moveDrag.id === a.id ? moveDrag : null;
+                const r = drag
+                  ? { ...base, x: base.x + drag.dx, y: base.y + drag.dy }
+                  : base;
+                return (
+                  <rect
+                    key={a.id}
+                    x={r.x * layout.w}
+                    y={r.y * layout.h}
+                    width={r.w * layout.w}
+                    height={r.h * layout.h}
+                    fill={a.color ?? "#ffffff"}
+                    stroke={
+                      selectedId === a.id ? "#2563eb" : "#d4d4d4"
+                    }
+                    strokeDasharray={selectedId === a.id ? "" : "4 3"}
+                    strokeWidth={selectedId === a.id ? 2 : 1}
+                    style={{
+                      // An armed eyedropper must sample through the
+                      // annotation to the page underneath.
+                      pointerEvents:
+                        tool === "select" && !eyedropper ? "auto" : "none",
+                      cursor:
+                        tool === "select"
+                          ? selectedId === a.id
+                            ? "move"
+                            : "pointer"
+                          : undefined,
+                    }}
+                    onPointerDown={(e) => onAnnotationPointerDown(e, a)}
+                  />
+                );
               })}
 
-              {/* In-progress gestures */}
-              {draftStroke && (
+              {live?.kind === "whiteout" && (
+                <rect
+                  x={live.rect.x * layout.w}
+                  y={live.rect.y * layout.h}
+                  width={live.rect.w * layout.w}
+                  height={live.rect.h * layout.h}
+                  fill={whiteoutColor}
+                  stroke="#2563eb"
+                  strokeDasharray="4 3"
+                />
+              )}
+
+              {tapTarget?.kind === "corner" && (
+                <circle
+                  cx={tapTarget.start.x * layout.w}
+                  cy={tapTarget.start.y * layout.h}
+                  r={5}
+                  fill="#ffffff"
+                  stroke="#2563eb"
+                  strokeWidth={2}
+                />
+              )}
+
+              <g onPointerDown={onInkPointerDown}>{inkLayer}</g>
+
+              {live?.kind === "ink" && (
                 <path
-                  d={svgPath(draftStroke)}
+                  d={inkSvgPath(live.points, layout.w, layout.h)}
                   fill="none"
                   stroke={color}
                   strokeWidth={Math.max(1, inkWidth * layoutMinDim)}
@@ -2314,49 +3226,40 @@ export function PageAnnotationEditor({
                   strokeLinejoin="round"
                 />
               )}
-              {draftRect && (
-                <rect
-                  x={draftRect.x * layout.w}
-                  y={draftRect.y * layout.h}
-                  width={draftRect.w * layout.w}
-                  height={draftRect.h * layout.h}
-                  fill={whiteoutColor}
-                  stroke="#2563eb"
-                  strokeDasharray="4 3"
-                />
-              )}
             </svg>
 
-            {/* Resize handles around the selected whiteout box. Hidden
-                while it is being moved — the box is following the finger
-                and the dots would lag it. */}
-            {tool === "select" &&
-              !eyedropper &&
-              selectedWhiteoutAnnotation &&
-              !(moveDrag && moveDrag.id === selectedWhiteoutAnnotation.id) &&
-              (() => {
-                const r =
-                  whiteoutResizeRect ??
-                  uprightRectToDisplay(selectedWhiteoutAnnotation, rotation);
-                return RESIZE_HANDLES.map((h) => (
+            {/* Resize handles around the selected whiteout or drawing.
+                Hidden while it is being moved: the box is following the
+                finger and the dots would lag it. */}
+            {hasHandles && resizable && resizableBox && (
+              <>
+                {resizable.kind === "ink" && (
                   <div
-                    key={h.h}
-                    aria-label={`Resize whiteout ${h.h}`}
-                    className="absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-blue-600 bg-white shadow"
+                    className="absolute border border-dashed border-blue-500 pointer-events-none"
                     style={{
-                      left: (r.x + h.x * r.w) * layout.w,
-                      top: (r.y + h.y * r.h) * layout.h,
-                      cursor: h.cursor,
-                      touchAction: "none",
+                      left: resizableBox.x * layout.w,
+                      top: resizableBox.y * layout.h,
+                      width: resizableBox.w * layout.w,
+                      height: resizableBox.h * layout.h,
                     }}
-                    onPointerDown={(e) =>
-                      onWhiteoutHandleDown(e, selectedWhiteoutAnnotation, h.h)
-                    }
-                    onPointerMove={onWhiteoutHandleMove}
-                    onPointerUp={onWhiteoutHandleUp}
                   />
-                ));
-              })()}
+                )}
+                <ResizeHandles
+                  label={
+                    resizable.kind === "ink"
+                      ? "Resize drawing"
+                      : "Resize whiteout"
+                  }
+                  left={resizableBox.x * layout.w}
+                  top={resizableBox.y * layout.h}
+                  width={resizableBox.w * layout.w}
+                  height={resizableBox.h * layout.h}
+                  coarse={coarsePointer}
+                  cornersOnly={resizable.kind === "ink"}
+                  onHandleDown={(e, h) => onResizeHandleDown(e, resizable, h)}
+                />
+              </>
+            )}
 
             {/* Text annotations as DOM so editing/moving feels native. */}
             {textAnnotations.map((a) => {
@@ -2375,13 +3278,11 @@ export function PageAnnotationEditor({
                       ? // ring (box-shadow), NOT outline: Chrome leaves
                         // stale outline fragments behind when the element
                         // moves inside a scaled/composited layer.
-                        "ring-2 ring-blue-500 rounded-sm"
+                        "ring-2 ring-blue-500 rounded-sm forced-colors:outline-2"
                       : "",
                   ].join(" ")}
                   style={textStyle(a)}
                   onPointerDown={(e) => onAnnotationPointerDown(e, a)}
-                  onPointerMove={onMoveDragMove}
-                  onPointerUp={() => onMoveDragUp(a)}
                   onDoubleClick={() => onTextDoubleClick(a)}
                 >
                   {a.text}
@@ -2393,39 +3294,35 @@ export function PageAnnotationEditor({
                 position + rotation so the resize handles rotate with the
                 box; the native textarea resize grip is replaced by the
                 same 8-dot handles the whiteout uses. */}
-            {textDraft && (
+            {textDraft && draftDisplay && (
               <div
                 className="absolute"
                 style={{
-                  left:
-                    uprightPointToDisplay(
-                      { x: textDraft.x, y: textDraft.y },
-                      rotation
-                    ).x * layout.w,
-                  top:
-                    uprightPointToDisplay(
-                      { x: textDraft.x, y: textDraft.y },
-                      rotation
-                    ).y * layout.h,
-                  transform: `rotate(${displayTextAngle(textDraft.angle, rotation)}deg)`,
+                  left: draftDisplay.x * layout.w,
+                  top: draftDisplay.y * layout.h,
+                  // What is typed is where it will stay, not the frame.
+                  transform: `rotate(${draftAngle}deg) translate(${-TEXT_BOX_EDGE.x}px, ${textShift * draftFontPx - TEXT_BOX_EDGE.y}px)`,
                   transformOrigin: "top left",
                 }}
               >
                 <textarea
                   ref={textareaRef}
-                  autoFocus
                   value={textDraft.value}
+                  rows={Math.max(2, draftRows)}
                   aria-label="Text annotation content"
-                  placeholder="Type here…"
+                  placeholder={TEXT_BOX_PLACEHOLDER}
                   onChange={(e) =>
                     setTextDraft((d) =>
                       d ? { ...d, value: e.target.value } : d
                     )
                   }
                   onBlur={(e) => {
-                    // A resize-handle drag can steal focus mid-gesture —
-                    // the handle's pointerup refocuses; don't commit.
-                    if (draftResizeRef.current) return;
+                    // The whole window lost focus, not the box: it comes
+                    // back with the window.
+                    if (document.activeElement === e.currentTarget) return;
+                    // A resize-handle drag can steal focus mid-gesture;
+                    // the end of the drag refocuses, so don't commit.
+                    if (gestureRef.current?.kind === "textBox") return;
                     // Focus moving into the toolbar (size slider, presets)
                     // keeps the draft open so it can be styled while typing;
                     // tool switches and Done commit explicitly, everything
@@ -2436,49 +3333,56 @@ export function PageAnnotationEditor({
                   }}
                   onPointerDown={(e) => e.stopPropagation()}
                   className={[
-                    "block bg-white/80 dark:bg-white/80 border border-blue-500 rounded-sm px-0.5 focus:outline-none focus:ring-2 focus:ring-blue-400 resize-none",
+                    "block bg-white/80 dark:bg-white/80 border border-blue-500 rounded-sm px-0.5 focus:outline-hidden focus:ring-2 focus:ring-blue-400 resize-none placeholder:text-neutral-600",
                     // CSS mins apply until the handles set an explicit box.
-                    textDraft.boxW == null ? "min-w-40 min-h-[2.5em]" : "",
+                    textDraft.boxW == null ? "min-h-[2.5em]" : "",
                   ].join(" ")}
                   style={{
                     color: textDraft.color,
-                    fontSize: Math.max(1, textDraft.size * layoutMinDim),
+                    fontSize: draftFontPx,
                     lineHeight: TEXT_LINE_HEIGHT,
                     fontFamily: ANNOTATION_FONT_FAMILY,
-                    width:
-                      textDraft.boxW != null
-                        ? textDraft.boxW * layout.w
-                        : undefined,
+                    fontKerning: "none",
+                    tabSize: 4,
+                    maxWidth: draftRoom,
+                    maxHeight:
+                      textDraft.boxH == null ? draftRoomBelow : undefined,
+                    width: draftWidth,
                     height:
                       textDraft.boxH != null
                         ? textDraft.boxH * layout.h
                         : undefined,
                   }}
                 />
-                {RESIZE_HANDLES.map((h) => (
-                  <div
-                    key={h.h}
-                    aria-label={`Resize text box ${h.h}`}
-                    className="absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-blue-600 bg-white shadow"
-                    style={{
-                      left: `${h.x * 100}%`,
-                      top: `${h.y * 100}%`,
-                      cursor: h.cursor,
-                      touchAction: "none",
-                    }}
-                    // preventDefault keeps a mouse-drag from blurring the
-                    // textarea (mousedown's default is the focus change).
-                    onMouseDown={(e) => e.preventDefault()}
-                    onPointerDown={(e) => onDraftHandleDown(e, h.h)}
-                    onPointerMove={onDraftHandleMove}
-                    onPointerUp={onDraftHandleUp}
-                  />
-                ))}
+                <ResizeHandles
+                  label="Resize text box"
+                  left={0}
+                  top={0}
+                  width={draftBox.w}
+                  height={draftBox.h}
+                  coarse={coarsePointer}
+                  onHandleDown={onDraftHandleDown}
+                />
               </div>
             )}
           </div>
           </div>
         )}
+
+        {/* The page's focus frame. Around the page itself it would be cut
+            off, because the page fills this area or is zoomed beyond it. */}
+        <div
+          aria-hidden
+          data-testid="page-focus-frame"
+          className="pointer-events-none absolute inset-0 hidden border-2 border-blue-600 group-has-[[role=application]:focus-visible]/area:block"
+        />
+
+        <p id="page-keyboard-hint" className="sr-only">
+          {KEYBOARD_HINTS[tool]}
+        </p>
+        <p role="status" className="sr-only">
+          {spoken}
+        </p>
 
         {/* Transient hint toast — fades in/out above the zoom pill. Kept
             mounted so the opacity transition can fade the text out. */}
@@ -2500,10 +3404,10 @@ export function PageAnnotationEditor({
         {view.zoom !== 1 && (
           <button
             type="button"
-            onClick={resetView}
-            aria-label="Reset zoom"
+            // The button goes, and the focus must not go with it.
+            onClick={() => andKeepFocus(resetView)}
             title="Back to 100%"
-            className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3 h-8 rounded-full text-xs font-medium bg-neutral-900/80 text-white dark:bg-white/90 dark:text-neutral-900 shadow-lg backdrop-blur tabular-nums"
+            className="absolute bottom-4 left-1/2 -translate-x-1/2 px-3 h-8 rounded-full text-xs font-medium bg-neutral-900/80 text-white dark:bg-white/90 dark:text-neutral-900 shadow-lg backdrop-blur tabular-nums pointer-coarse:before:absolute pointer-coarse:before:-inset-1.5"
           >
             {Math.round(view.zoom * 100)}% · Reset
           </button>
@@ -2511,6 +3415,19 @@ export function PageAnnotationEditor({
       </div>
 
       {showHelp && <EditorHelpOverlay onClose={() => setShowHelp(false)} />}
+      {signaturePadOpen && (
+        <SignaturePad
+          colors={SIGNATURE_COLORS}
+          hasSaved={savedSignature !== null}
+          onForget={forgetSignature}
+          onUse={placeDrawnSignature}
+          drawing={padDrawing}
+          onClose={(drawing) => {
+            setPadDrawing(drawing);
+            setSignaturePadOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -2528,12 +3445,12 @@ const HELP_TOPICS: {
   {
     name: "Select",
     icon: <CursorIcon />,
-    body: "Tap any edit (text, ink, whiteout) to select it — its color and size controls appear in the toolbar. Drag the selected edit to move it. A selected whiteout (or a text box while typing) gets round handles to resize. To change existing text, select it and hit “Edit text”, or double-tap it.",
+    body: "Tap any edit (text, ink, whiteout) to select it: its color and size controls appear in the toolbar. Drag the selected edit to move it, or press “Tap to place” and tap where it should go. A selected whiteout (or a text box while typing) gets round handles to resize. A selected drawing or signature gets them on its corners. Drag a handle, or tap it and then tap where it should go. To change existing text, select it and hit “Edit text”, or double-tap it.",
   },
   {
-    name: "Pan",
+    name: "Move",
     icon: <HandIcon />,
-    body: "Drag to move around the page, useful while zoomed in. You can also pinch with two fingers (or ctrl+scroll on a trackpad) to zoom at any time, with any tool.",
+    body: "Zoom with the + and − buttons, then drag to move around the page or tap what should be in the middle. With any tool you can also pinch with two fingers (or ctrl+scroll on a trackpad).",
   },
   {
     name: "Text",
@@ -2543,22 +3460,28 @@ const HELP_TOPICS: {
   {
     name: "Draw",
     icon: <PenIcon />,
-    body: "Freehand ink — sign your name or annotate. Pick pen color and width in the toolbar. To reuse a signature: draw it once, switch to Select, tap the stroke, “Save as signature”; after that, “Insert signature” here stamps it on any page.",
+    body: "Freehand ink on the page. Pick pen color and width in the toolbar. To sign, press “New signature”: you get a large area to sign on, then tap the page where the signature should go. If you save it, “Insert signature” puts it on any page. The copy is on this device. This app does not upload it, but a backup of the device may contain it. “Forget signature” deletes it. You can also keep a stroke you drew on a page: select it and press “Save as signature”.",
   },
   {
     name: "Whiteout",
     icon: <WhiteoutIcon />,
-    body: "Drag a box to cover existing content — white to blend with paper, black for redaction-style blocks, or any custom color (the eyedropper matches the page). Covering is visual only; the underlying data stays in the file. Type replacement text on top with the Text tool.",
+    body: "Drag a box to cover existing content, or tap two opposite corners of it: white to blend with paper, black for redaction-style blocks, or any custom color (the eyedropper matches the page). What is underneath stays in the downloaded file unless you turn on “Remove hidden content” under Options. Type replacement text on top with the Text tool.",
   },
 ];
 
 function EditorHelpOverlay(props: { onClose: () => void }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
+  useBackToClose(props.onClose);
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label="Editor help"
-      className="absolute inset-0 z-10 flex items-center justify-center p-4"
+      // Not `absolute`: the editor behind it may be scrolled.
+      className="outline-none fixed inset-0 z-10 flex items-center justify-center p-4"
     >
       <div
         className="absolute inset-0 bg-black/40 dark:bg-black/60"
@@ -2574,7 +3497,7 @@ function EditorHelpOverlay(props: { onClose: () => void }) {
             type="button"
             onClick={props.onClose}
             aria-label="Close help"
-            className="h-8 w-8 rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center justify-center"
+            className="h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 rounded-md text-neutral-500 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center justify-center"
             title="Close (Esc)"
           >
             <svg
@@ -2612,6 +3535,13 @@ function EditorHelpOverlay(props: { onClose: () => void }) {
         </ul>
 
         <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400 border-t border-neutral-200 dark:border-neutral-800 pt-3">
+          Without a mouse: press Tab until the page has a frame. Enter then adds
+          a text or whiteout, or selects the next edit. The arrow keys move it,
+          Shift with the arrow keys resizes a whiteout or drawing, and Delete
+          removes it. With the Move tool, plus and minus zoom and the arrow keys
+          move around.
+        </p>
+        <p className="text-xs leading-relaxed text-neutral-600 dark:text-neutral-400">
           Everything saves automatically — closing the editor never loses
           work. Every change is undoable with the ⟲ / ⟳ buttons
           (Cmd/Ctrl+Z), and “Clear edits” removes everything on
@@ -2620,6 +3550,149 @@ function EditorHelpOverlay(props: { onClose: () => void }) {
       </div>
     </div>
   );
+}
+
+// ---------------------------------------------------------------------------
+// Stage pieces
+// ---------------------------------------------------------------------------
+
+/**
+ * The saved strokes. A component of its own so a running gesture does not
+ * redraw them: its props only change with the edits, the selection and the
+ * zoom (`moving` is set only while one of these strokes is dragged). It
+ * takes no callback, because a new function would redraw it too: presses
+ * are handled by the parent, which finds the stroke by `data-ink`.
+ */
+function InkLayer(props: {
+  strokes: InkAnnotation[];
+  rotation: PageItem["rotation"];
+  /** Layout pixel size of the stage. */
+  w: number;
+  h: number;
+  selectedId: string | null;
+  selectable: boolean;
+  hitWidth: number;
+  moving: InkTransform | null;
+}) {
+  const { strokes, rotation, w, h, selectedId, selectable, moving } = props;
+  const items = strokes.map((ann) => ({
+    ann,
+    d: inkStrokes(
+      ann.points.map((p) => uprightPointToDisplay(p, rotation)),
+      ann.starts
+    )
+      .map((stroke) => inkSvgPath(stroke, w, h))
+      .join(" "),
+  }));
+  /** Scaled together with the stroke it is as thick as it will be after that. */
+  const lineWidth = (ann: InkAnnotation) => {
+    const scale = moving?.id === ann.id ? moving.scale : 1;
+    return Math.max(1, inkLineWidth(ann.width * scale, w, h)) / scale;
+  };
+  const transformOf = (id: string) =>
+    moving && moving.id === id
+      ? `translate(${moving.dx * w} ${moving.dy * h}) scale(${moving.scale})`
+      : undefined;
+  const cursorOf = (id: string) =>
+    selectable ? (selectedId === id ? "move" : "pointer") : undefined;
+  return (
+    <g
+      fill="none"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      style={{ pointerEvents: selectable ? "stroke" : "none" }}
+    >
+      {/* Invisible wide copies, easy to hit with a finger. All of them lie
+          below the visible strokes, so a tap right on a stroke gets it. */}
+      {items.map(({ ann, d }) => (
+        <path
+          key={ann.id}
+          data-ink={ann.id}
+          d={d}
+          stroke="transparent"
+          strokeWidth={Math.max(lineWidth(ann), props.hitWidth)}
+          transform={transformOf(ann.id)}
+          style={{ cursor: cursorOf(ann.id) }}
+        />
+      ))}
+      {items.map(({ ann, d }) => (
+        <g key={ann.id} transform={transformOf(ann.id)}>
+          {selectedId === ann.id && (
+            <path
+              d={d}
+              stroke="#60a5fa"
+              strokeOpacity={0.5}
+              strokeWidth={lineWidth(ann) + 6}
+              style={{ pointerEvents: "none" }}
+            />
+          )}
+          <path
+            data-ink={ann.id}
+            d={d}
+            stroke={ann.color}
+            strokeWidth={lineWidth(ann)}
+            style={{ cursor: cursorOf(ann.id) }}
+            />
+        </g>
+      ))}
+    </g>
+  );
+}
+
+/**
+ * Resize dots around a box. Each has an invisible grab area larger than
+ * the dot; it shrinks on small boxes so the areas do not cover each other
+ * or the middle of the box, which is where it is moved.
+ */
+function ResizeHandles(props: {
+  /** Start of the accessible name; the handle id follows. */
+  label: string;
+  /** Box in px, relative to the positioned parent. */
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  coarse: boolean;
+  cornersOnly?: boolean;
+  onHandleDown: (e: ReactPointerEvent<Element>, handle: ResizeHandle) => void;
+}) {
+  const { left, top, width, height } = props;
+  const max = (props.coarse ? HANDLE_HIT_PX.coarse : HANDLE_HIT_PX.fine) / 2;
+  // Half the grab area: at least the dot (7 px), at most a quarter side.
+  const reach = (side: number) => Math.max(7, Math.min(max, side / 4));
+  // The area is placed from inside the dot's 2 px border.
+  const insetX = 5 - reach(width);
+  const insetY = 5 - reach(height);
+  const handles = RESIZE_HANDLES.filter(
+    (h) =>
+      (h.x !== 0.5 ||
+        (!props.cornersOnly && width >= MIN_EDGE_HANDLE_SIDE_PX)) &&
+      (h.y !== 0.5 ||
+        (!props.cornersOnly && height >= MIN_EDGE_HANDLE_SIDE_PX))
+  );
+  return handles.map((h) => (
+    <div
+      key={h.h}
+      aria-label={`${props.label} ${h.h}`}
+      className="absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-blue-600 bg-white shadow"
+      style={{
+        left: left + h.x * width,
+        top: top + h.y * height,
+        cursor: h.cursor,
+        touchAction: "none",
+      }}
+      // preventDefault keeps a mouse-drag from blurring the text box
+      // (mousedown's default is the focus change).
+      onMouseDown={(e) => e.preventDefault()}
+      onPointerDown={(e) => props.onHandleDown(e, h.h)}
+    >
+      <span
+        aria-hidden
+        className="absolute"
+        style={{ left: insetX, right: insetX, top: insetY, bottom: insetY }}
+      />
+    </div>
+  ));
 }
 
 // ---------------------------------------------------------------------------
@@ -2641,13 +3714,16 @@ function ToolButton(props: {
       aria-pressed={props.active}
       title={props.title}
       className={[
-        "px-2.5 inline-flex items-center justify-center",
+        "min-w-12 px-1.5 inline-flex flex-col items-center justify-center gap-0.5",
         props.active
           ? "bg-blue-600 text-white"
           : "text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800",
       ].join(" ")}
     >
       {props.children}
+      <span className="text-[11px] leading-none">
+        {props.label.replace(" tool", "")}
+      </span>
     </button>
   );
 }
@@ -2692,7 +3768,7 @@ function ColorSwatchGroup(props: {
     <div
       role="group"
       aria-label={props.label}
-      className="shrink-0 flex items-center gap-1 px-1.5 h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900"
+      className="shrink-0 flex items-center gap-1 px-1.5 h-9 pointer-coarse:h-11 pointer-coarse:gap-4 pointer-coarse:px-2.5 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900"
     >
       {props.presets.map((c) => (
         <button
@@ -2703,7 +3779,8 @@ function ColorSwatchGroup(props: {
           aria-pressed={props.value === c.value}
           title={c.label}
           className={[
-            "h-5 w-5 rounded-full border-2",
+            // The invisible frame makes it large enough for a finger.
+            "relative h-5 w-5 pointer-coarse:before:absolute pointer-coarse:before:-inset-x-2 pointer-coarse:before:-inset-y-3 rounded-full border-2 forced-color-adjust-none",
             props.value === c.value
               ? "border-blue-500 ring-2 ring-blue-400/40"
               : "border-neutral-300 dark:border-neutral-600",
@@ -2714,7 +3791,10 @@ function ColorSwatchGroup(props: {
       <label
         title="Custom color"
         className={[
-          "relative h-5 w-5 rounded-full border-2 cursor-pointer",
+          "relative h-5 w-5 rounded-full border-2 cursor-pointer forced-color-adjust-none",
+          // The input itself is invisible.
+          "has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-blue-600 dark:has-focus-visible:outline-blue-400",
+          "pointer-coarse:before:absolute pointer-coarse:before:-inset-x-2 pointer-coarse:before:-inset-y-3",
           customActive
             ? "border-blue-500 ring-2 ring-blue-400/40"
             : "border-neutral-300 dark:border-neutral-600",
@@ -2742,7 +3822,7 @@ function ColorSwatchGroup(props: {
         aria-pressed={props.eyedropperActive}
         title="Eyedropper — tap the page to pick its color"
         className={[
-          "h-6 w-6 rounded inline-flex items-center justify-center",
+          "h-6 w-6 pointer-coarse:h-11 pointer-coarse:w-9 rounded inline-flex items-center justify-center",
           props.eyedropperActive
             ? "bg-blue-600 text-white"
             : "text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800",
@@ -2774,11 +3854,19 @@ function SliderSizeControl(props: {
   onCommit: (size: number) => void;
 }) {
   const sliderValue = sizeToSliderValue(props.value);
+  /** The slider was moved and that is not committed yet. */
+  const previewingRef = useRef(false);
+  const finishPreview = (el: HTMLInputElement) => {
+    // Tabbing past the slider must not touch the size.
+    if (!previewingRef.current) return;
+    previewingRef.current = false;
+    props.onCommit(sliderValueToSize(Number(el.value)));
+  };
   return (
     <div
       role="group"
       aria-label={props.label}
-      className="shrink-0 flex items-center h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
+      className="shrink-0 flex items-center h-9 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
     >
       {props.presets.map((o) => {
         const active = sizeToSliderValue(o.value) === sliderValue;
@@ -2790,7 +3878,7 @@ function SliderSizeControl(props: {
             aria-pressed={active}
             title={`${props.label}: ${o.label} (${sizeToSliderValue(o.value)})`}
             className={[
-              "px-2.5 h-full text-xs font-medium",
+              "px-2.5 pointer-coarse:min-w-11 h-full text-xs font-medium",
               active
                 ? "bg-neutral-900 text-white dark:bg-white dark:text-neutral-900"
                 : "text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-800",
@@ -2808,25 +3896,15 @@ function SliderSizeControl(props: {
         step={1}
         value={sliderValue}
         aria-label={props.sliderLabel}
-        onChange={(e) =>
-          props.onPreview(sliderValueToSize(Number(e.target.value)))
-        }
-        onPointerUp={(e) =>
-          props.onCommit(
-            sliderValueToSize(Number((e.target as HTMLInputElement).value))
-          )
-        }
-        onBlur={(e) =>
-          props.onCommit(sliderValueToSize(Number(e.target.value)))
-        }
-        onKeyUp={(e) => {
-          if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-            props.onCommit(
-              sliderValueToSize(Number((e.target as HTMLInputElement).value))
-            );
-          }
+        onChange={(e) => {
+          previewingRef.current = true;
+          props.onPreview(sliderValueToSize(Number(e.target.value)));
         }}
-        className="w-20 sm:w-24 mx-2 accent-blue-600"
+        onPointerUp={(e) => finishPreview(e.currentTarget)}
+        onBlur={(e) => finishPreview(e.currentTarget)}
+        // Any key: arrows, Page Up / Down, Home and End all move a slider.
+        onKeyUp={(e) => finishPreview(e.currentTarget)}
+        className="w-20 sm:w-24 pointer-coarse:h-11 mx-2 accent-blue-600"
       />
       <span
         className="pr-2 text-xs tabular-nums text-neutral-500 dark:text-neutral-400 w-7 text-right select-none"

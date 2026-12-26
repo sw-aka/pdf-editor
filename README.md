@@ -24,13 +24,13 @@ To keep using it without a connection, turn on **Offline mode** at the bottom of
 
 ## Move pages around
 
-Drag pages into order, across as many documents as you like. Select several to rotate, duplicate or delete them together, or download only those pages as their own PDF. Every step can be undone.
+Drag pages into order, across as many documents as you like. Select several to move, reverse, rotate, duplicate or delete them together, or download only those pages as their own PDF. You can also split a document into several files: one per page, every few pages, or the page ranges you type. Every step can be undone.
 
-![Dragging a page to a new position, then opening another page and signing it.](docs/screenshots/reorder-and-sign.webp)
+![Dropping two files in, dragging the form to a new position, signing it on the large signing area and downloading the result.](docs/screenshots/reorder-and-sign.webp)
 
 ## Write, sign and cover
 
-Open any page to type on it, draw, or place a signature you saved earlier. Zoom in as far as five times for small form fields.
+Open any page to type on it, draw, or sign it on a large signing area. You can use a signature once, or save it on your device and place it again later. Tap where text or a signature should go, or drag it. Zoom in as far as five times for small form fields.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/editor-dark.png">
@@ -39,7 +39,7 @@ Open any page to type on it, draw, or place a signature you saved earlier. Zoom 
 </picture>
 
 > [!WARNING]
-> Whiteout only covers content. What is underneath stays in the exported PDF and can be recovered, so do not use it to hide confidential text. The same goes for parts of a page that were cropped away in another app.
+> Whiteout only covers content. What is underneath stays in the exported PDF and can be recovered. The same goes for parts of a page that were cropped away in another app. To hide confidential text, also turn on **Options > Remove hidden content**: it saves every page as a picture, without anything hidden.
 
 ## Works on a phone
 
@@ -62,16 +62,15 @@ The same editor adapts to touch: tap to select, press and drag to reorder, pinch
 | | |
 |---|---|
 | **Opens** | PDF (including password-protected), PNG, JPEG, WebP, GIF, BMP, AVIF, Word `.docx`, `.txt`, `.md` |
-| **Saves** | One PDF in A3, A4 or A5, with optional page numbers, margins, title and author, and a password |
+| **Saves** | One PDF with every page in its own size, or in A3, A4, A5 or Letter, with optional page numbers, margins, title and author, and a password |
 | **Also** | Extracts text, inserts blank pages, saves selected pages separately |
 
 Good to know:
 
-- Every page is fitted to the paper size you choose. Original page sizes are not kept.
 - Word and text files become pictures of their pages, so their text cannot be selected afterwards. Complex Word layouts may look different.
 - Existing PDF text cannot be edited in place. Cover it and type on top instead.
 - Filled form fields and signatures from other apps are kept as they look, but can no longer be edited. The editor warns you if it cannot draw one. Links and bookmarks are not carried over.
-- PDFs whose owner locked them against editing can be viewed but not included in a download.
+- PDFs that open without a password, but whose owner restricted printing, copying or editing, can be viewed, but only be part of a download once the owner's password is entered.
 - SVG images and old `.doc` files are not supported.
 
 ## Privacy
@@ -79,14 +78,15 @@ Good to know:
 - Your documents are read, changed and saved inside your browser. The app has no server that receives them, no analytics and no third-party scripts.
 - The site tells your browser to refuse connections to any other server (a [Content Security Policy](next.config.ts)), as a second safeguard if a file or a bug ever tried to load or send something.
 - Location and camera details in JPEG photos you add are removed. In photos that are already inside a PDF they are removed too, with rare exceptions such as damaged pictures and JPEG 2000.
-- A signature you choose to save, and the offline mode setting, are kept in your browser's storage on your device. Clearing the site's data in your browser removes them.
+- A signature you choose to save, and the offline mode setting, are kept in your browser's storage on your device. The app doesn't upload them, but a backup of your device may contain them. "Forget signature" in the page editor deletes the signature. Clearing the site's data in your browser removes both.
+- While you work, the open tab remembers your changes (page order, options, added text and drawings, and the names of your files) in case your phone closes it in the background. The files themselves and passwords are never stored. The changes are deleted when you close the tab or download the document, and are not used after 24 hours.
 - Like any website, the server that delivers the page can see that your browser requested it, including your IP address.
 
 To check for yourself, open your browser's developer tools, switch to the Network tab and edit a document. Or turn on offline mode, disconnect, and keep working.
 
 ## Run your own copy
 
-You need [Node.js](https://nodejs.org/) 20.9 or later. Building needs an internet connection, because it downloads the packages and the Geist font. The running app does not.
+You need [Node.js](https://nodejs.org/) 20.9 or later. Building needs an internet connection, because it downloads the packages and the Geist and Arimo fonts. The running app does not.
 
 ```sh
 git clone https://github.com/sw-aka/pdf-editor.git
@@ -115,6 +115,6 @@ To host it for others:
 
 ## Licence
 
-PDF Page Editor is free software under the [GNU Affero General Public License, version 3 only](LICENSE). It comes with no warranty. Licences of the included software and font are in [third-party-notices.txt](public/third-party-notices.txt).
+PDF Page Editor is free software under the [GNU Affero General Public License, version 3 only](LICENSE). It comes with no warranty. Licences of the included software and fonts are in [third-party-notices.txt](public/third-party-notices.txt).
 
 The documents in the screenshots are invented.

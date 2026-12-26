@@ -63,6 +63,19 @@ export function isOfflineModeEnabled(): boolean {
 }
 
 /**
+ * True when the app is really stored. The browser may have deleted it to free
+ * space while the choice above survived. The worker stores the page last, so
+ * the page being there means that everything it needs is there too.
+ */
+export async function hasOfflineCopy(): Promise<boolean> {
+  try {
+    return (await caches.match("/")) !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Build the deduplicated list of URLs to precache from the raw resource
  * timing entry names. Pure — unit-tested in `offline.test.ts`.
  *
@@ -113,48 +126,118 @@ async function warmLazyChunks(): Promise<void> {
   ]);
 }
 
-/** Ask the active service worker to fetch + cache `urls`; resolves when done. */
-async function precacheLoadedAssets(): Promise<void> {
-  const registration = await navigator.serviceWorker.ready;
-  const worker = registration.active;
-  if (!worker) throw new Error("The service worker failed to activate.");
+/**
+ * The registration's worker, once it runs. Not `navigator.serviceWorker.ready`:
+ * after turning offline mode off and on again in one tab, that still gives the
+ * removed registration.
+ */
+function activeWorker(
+  registration: ServiceWorkerRegistration
+): Promise<ServiceWorker> {
+  const { active, installing, waiting } = registration;
+  if (active) return Promise.resolve(active);
+  return new Promise((resolve, reject) => {
+    const worker = installing ?? waiting;
+    const check = () => {
+      if (!worker || worker.state === "redundant") {
+        reject(new Error("The service worker failed to activate."));
+      } else if (worker.state.startsWith("activat")) resolve(worker);
+    };
+    worker?.addEventListener("statechange", check);
+    check();
+  });
+}
+
+/** Without a new file for this long, the download counts as failed. */
+const DOWNLOAD_STALL_MS = 60_000;
+
+/** Ask the service worker to fetch + cache all files; resolves when done. */
+async function precacheLoadedAssets(
+  registration: ServiceWorkerRegistration
+): Promise<void> {
+  const worker = await activeWorker(registration);
   const urls = collectPrecacheUrls(
     performance.getEntriesByType("resource").map((entry) => entry.name),
     window.location.origin
   );
   await new Promise<void>((resolve, reject) => {
-    // Guard against a wedged worker so the toggle can't spin forever.
-    const timer = setTimeout(
-      () => reject(new Error("Timed out downloading the app files.")),
-      60_000
-    );
+    // Guard against a wedged worker so the toggle can't spin forever. Each
+    // file starts the wait anew: a slow connection may need minutes in all.
+    let timer: ReturnType<typeof setTimeout>;
+    const waitForMore = () => {
+      clearTimeout(timer);
+      timer = setTimeout(
+        () => reject(new Error("Timed out downloading the app files.")),
+        DOWNLOAD_STALL_MS
+      );
+    };
+    waitForMore();
     const channel = new MessageChannel();
     channel.port1.onmessage = (event) => {
+      if (event.data?.progress) return waitForMore();
       clearTimeout(timer);
       if (event.data?.ok) resolve();
-      else reject(new Error("Some app files failed to download."));
+      else if (event.data?.storageFull) {
+        reject(new Error("There is not enough free space to store the app."));
+      } else reject(new Error("Some app files failed to download."));
     };
-    worker.postMessage({ type: "PRECACHE", urls }, [channel.port2]);
+    worker.postMessage({ type: "PRECACHE", urls, progress: true }, [
+      channel.port2,
+    ]);
   });
+}
+
+/** Held while a tab turns offline mode on; closing the tab releases it. */
+const DOWNLOAD_LOCK = "pdf-editor-offline-download";
+
+/**
+ * If the tab was closed during that download, the worker may still have
+ * finished it, and would serve the stored app although the switch says "off".
+ * Called on page load; does nothing while another tab is downloading.
+ */
+export async function removeUnfinishedDownload(): Promise<void> {
+  if (!isOfflineModeSupported()) return;
+  try {
+    await navigator.locks?.request(
+      DOWNLOAD_LOCK,
+      { ifAvailable: true },
+      async (lock) => {
+        if (lock && !isOfflineModeEnabled()) await disableOfflineMode();
+      }
+    );
+  } catch {
+    // Storage blocked: then nothing was stored either.
+  }
 }
 
 /**
  * Turn offline mode on: register the SW, download the whole app into Cache
  * Storage, and persist the choice. Rejects (with a user-presentable Error)
- * if anything failed — the caller must not report success in that case.
+ * if anything failed, after removing what was stored so far: the switch then
+ * says "off", and that must be true.
  */
 export async function enableOfflineMode(): Promise<void> {
-  await navigator.serviceWorker.register("/sw.js");
-  await warmLazyChunks();
-  await precacheLoadedAssets();
-  localStorage.setItem(OFFLINE_MODE_STORAGE_KEY, "1");
+  const download = async () => {
+    // Another tab did it while this one waited for the lock.
+    if (isOfflineModeEnabled()) return;
+    try {
+      const registration = await navigator.serviceWorker.register("/sw.js");
+      await warmLazyChunks();
+      await precacheLoadedAssets(registration);
+      localStorage.setItem(OFFLINE_MODE_STORAGE_KEY, "1");
+    } catch (err) {
+      // Without locks, another tab may have turned it on meanwhile.
+      if (!isOfflineModeEnabled()) await disableOfflineMode().catch(() => {});
+      throw err;
+    }
+  };
+  await (navigator.locks
+    ? navigator.locks.request(DOWNLOAD_LOCK, download)
+    : download());
   // Best-effort: ask the browser not to evict the cache under storage
-  // pressure. Denial is fine — the cache just becomes evictable.
-  try {
-    await navigator.storage?.persist?.();
-  } catch {
-    /* ignore */
-  }
+  // pressure. Denial is fine: the cache just becomes evictable. Not awaited,
+  // because Firefox asks the user and waits for the answer.
+  void navigator.storage?.persist?.().catch(() => {});
 }
 
 /**
@@ -166,9 +249,11 @@ export async function enableOfflineMode(): Promise<void> {
 export async function syncOfflineCache(): Promise<void> {
   if (!isOfflineModeSupported() || !isOfflineModeEnabled()) return;
   try {
-    await navigator.serviceWorker.register("/sw.js");
+    const registration = await navigator.serviceWorker.register("/sw.js");
     await warmLazyChunks();
-    await precacheLoadedAssets();
+    // Turned off meanwhile, here or in another tab: don't store it again.
+    if (!isOfflineModeEnabled()) return;
+    await precacheLoadedAssets(registration);
   } catch {
     // Offline or transient failure — never surface; the cache still works.
   }
@@ -182,7 +267,11 @@ export async function syncOfflineCache(): Promise<void> {
 export async function disableOfflineMode(): Promise<void> {
   localStorage.removeItem(OFFLINE_MODE_STORAGE_KEY);
   const registrations = await navigator.serviceWorker.getRegistrations();
-  await Promise.all(registrations.map((r) => r.unregister()));
+  // Another app on the same host, in a folder of its own, keeps its worker.
+  const scope = new URL("/", window.location.href).href;
+  await Promise.all(
+    registrations.filter((r) => r.scope === scope).map((r) => r.unregister())
+  );
   const keys = await caches.keys();
   await Promise.all(
     keys

@@ -18,10 +18,9 @@
  *   1. `baseThumbnail` is upright; both thumbnails re-bake when content
  *      rotation or preview zoom changes. Reset restores rotation and picks
  *      up the current zoom resolution.
- *   2. `sources` grows only via `addFiles` and shrinks only via `clearAll`.
- *      Individual page removals do NOT prune the source — this keeps the
- *      pdf-lib export pipeline simple and lets the user re-add pages by
- *      hitting Reset.
+ *   2. `sources` grows via `addFiles` and `insertBlankPage`. It is emptied by
+ *      `clearAll` and when files are added to an empty grid. Removing single
+ *      pages does NOT prune the source, which keeps the export simple.
  *   3. Content rotation is always one of 0/90/180/270 and is combined with
  *      the source page's existing /Rotate value during export (for PDFs).
  *   4. Each page has its own `orientation` (portrait / landscape). The
@@ -37,13 +36,16 @@
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
   type ChangeEvent,
   type CSSProperties,
-  type DragEvent,
+  type RefObject,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   DndContext,
   KeyboardSensor,
@@ -52,31 +54,115 @@ import {
   closestCenter,
   useSensor,
   useSensors,
+  type DragCancelEvent,
   type DragEndEvent,
+  type DragOverEvent,
+  type DragStartEvent,
 } from "@dnd-kit/core";
 import {
   SortableContext,
-  arrayMove,
   rectSortingStrategy,
   sortableKeyboardCoordinates,
 } from "@dnd-kit/sortable";
 import dynamic from "next/dynamic";
 
-import { embedSourcePages, type EmbeddedSourcePage } from "@/lib/embed-pages";
-import { updateFormAppearances } from "@/lib/flatten-pdf";
+import { focusNext } from "./focus-next";
+import { useDialogFocus } from "./use-dialog-focus";
+import { usePageThumbnails } from "./usePageThumbnails";
+import {
+  buildPdf,
+  downloadFileName,
+  preloadPdfLib,
+  splitBaseName,
+  type PdfMetadata,
+} from "@/lib/build-pdf";
+import { buildSplit } from "@/lib/build-split";
+import { drawAndRead, readDataUrl, takeDataUrl } from "@/lib/canvas";
+import {
+  decodeImage,
+  pictureThumbnail,
+  reencodeAsJpeg,
+  reencodeAsPng,
+} from "@/lib/decode-image";
+import {
+  DEFAULT_MARGIN,
+  DEFAULT_PAGE_SIZE,
+  MAX_MARGIN_MM,
+  PAGE_SIZES,
+  PAGE_SIZE_IDS,
+  PT_PER_MM,
+  checkPageCount,
+  defaultOrientation,
+  exportSize,
+  type BlankSource,
+  type FileOrigin,
+  type ImageSource,
+  type PageSizeId,
+  type PdfSource,
+  type Source,
+} from "@/lib/document";
 import { userMessage } from "@/lib/app-files";
+import { canShareFile, isInAppBrowser, shareFile } from "@/lib/in-app-browser";
 import { embeddableImageType } from "@/lib/image-type";
-import { markLayers, restoreLayers } from "@/lib/pdf-layers";
 import {
   passwordProblem,
-  removePdfPassword,
-  savePdfWithPassword,
   tryPasswordForms,
+  unlockPdf,
 } from "@/lib/pdf-password";
-import { fontSupports } from "@/lib/pdf-text";
+import {
+  insertPages,
+  isOnGrid,
+  nearestEdge,
+  originalOrder,
+  placeIndex,
+  placesAround,
+  type Edge,
+  type Place,
+} from "@/lib/insert-place";
+import {
+  movePagesOver,
+  movePagesTo,
+  movedMessage,
+  pageRange,
+  pagesText,
+  reversePages,
+  rotatedMessage,
+} from "@/lib/page-order";
+import { isIos, stopZoomIntoFields } from "@/lib/ios-zoom";
 import { readJpegExifOrientation, stripJpegMetadata } from "@/lib/jpeg";
+import { extractText } from "@/lib/extract-text";
+import { startBackGuard } from "@/lib/back-guard";
+import {
+  buildChangeList,
+  fingerprint,
+  forgetChanges,
+  isTooOld,
+  isSameContent,
+  matchFiles,
+  pageInFile,
+  storeChanges,
+  storedChanges,
+  type ChangeList,
+} from "@/lib/change-list";
+import { closeTopLayer, useBackToClose } from "@/lib/open-layers";
+import { nextTask } from "@/lib/next-task";
+import { createPdfPool, orGiveUp, type PdfPool } from "@/lib/pdf-pool";
 import { openPdf } from "@/lib/pdfjs";
-import { saveBlob } from "@/lib/save";
+import {
+  copyBytesForPdfjs,
+  drawPdfPage,
+  renderPdfPage,
+  type OpenPdf,
+} from "@/lib/render-page";
+import { isNativePlatform, removeOldExports, saveBlob } from "@/lib/save";
+import { nextSpoken } from "@/lib/spoken";
+import {
+  STEPS_WITH_PREVIEWS,
+  stepsWithinLimit,
+  withPreviewsOf,
+  withoutPreviews,
+} from "@/lib/undo-memory";
+import type { PageRange } from "@/lib/split";
 import {
   makeBlankThumbnail,
   renderDocxToPages,
@@ -84,16 +170,9 @@ import {
   type RenderedPage,
 } from "@/lib/convert";
 import {
-  TEXT_BASELINE_RATIO,
-  TEXT_LINE_HEIGHT,
   compositeAnnotationsOnDataUrl,
-  inkSvgPath,
-  renderAnnotationOverlayPng,
-  uprightPointToDisplay,
-  uprightRectToDisplay,
   type NormRect,
   type PageAnnotation,
-  type TextAnnotation,
 } from "@/lib/annotations";
 import {
   PageAnnotationEditor,
@@ -101,9 +180,10 @@ import {
   type PageAnnotationHistory,
 } from "./PageAnnotationEditor";
 import { SourceNotice } from "./SourceNotice";
+import { ContinueCard, notTheseFiles } from "./ContinueCard";
+import { SplitDialog } from "./SplitDialog";
 import {
   SortablePage,
-  type Orientation,
   type PageItem,
   type Rotation,
 } from "./SortablePage";
@@ -115,107 +195,6 @@ const OfflineMode =
   process.env.NEXT_PUBLIC_BUILD_TARGET === "capacitor"
     ? () => null
     : dynamic(() => import("./OfflineMode"));
-
-// ---------------------------------------------------------------------------
-// Output paper sizes
-//
-// Every exported page uses one of these paper sizes (in PDF points, 1 pt =
-// 1/72 inch), oriented per-page via `PageItem.orientation`. Source content
-// — PDF pages or images — is fit inside the chosen page preserving aspect
-// ratio. Whole-page rotations flip the orientation; content rotations don't.
-// ---------------------------------------------------------------------------
-
-const PAGE_SIZES = {
-  A3: { width: 842, height: 1191 },
-  A4: { width: 595, height: 842 },
-  A5: { width: 420, height: 595 },
-} as const;
-
-// Per-page margin. Stored in PDF points internally so it composes directly
-// with the paper-size math; the user-facing unit is millimeters.
-const PT_PER_MM = 72 / 25.4;
-/**
- * Maximum margin a user can set. 40 mm ≈ 113 pt leaves a comfortable
- * content area even on A5 (the smallest supported paper size, ~148 mm
- * wide) without collapsing content to nothing.
- */
-const MAX_MARGIN_MM = 40;
-const DEFAULT_MARGIN = 0;
-
-type PageSizeId = keyof typeof PAGE_SIZES;
-const PAGE_SIZE_IDS = ["A3", "A4", "A5"] as const satisfies readonly PageSizeId[];
-const DEFAULT_PAGE_SIZE: PageSizeId = "A4";
-
-/**
- * Compute the oriented (width, height) tuple for a given paper size +
- * orientation. Portrait is the native orientation of the entries in
- * `PAGE_SIZES`; landscape swaps the axes.
- */
-function orientedSize(
-  id: PageSizeId,
-  orientation: Orientation
-): { width: number; height: number } {
-  const base = PAGE_SIZES[id];
-  return orientation === "landscape"
-    ? { width: base.height, height: base.width }
-    : { width: base.width, height: base.height };
-}
-
-/** Portrait if content is taller than wide, landscape otherwise. */
-function defaultOrientation(width: number, height: number): Orientation {
-  return width > height ? "landscape" : "portrait";
-}
-
-// ---------------------------------------------------------------------------
-// Source + page types
-// ---------------------------------------------------------------------------
-
-/**
- * A PDF source holds the pristine uploaded bytes so pdf-lib can re-open the
- * original document at export time. We never mutate these bytes.
- */
-type PdfSource = {
-  id: string;
-  kind: "pdf";
-  name: string;
-  /** Pristine PDF bytes used by pdf-lib during export. Never mutated. */
-  bytes: Uint8Array;
-  /** Number of pages in the original document (for display + sanity checks). */
-  pageCount: number;
-};
-
-/**
- * An image source already holds bytes in a format pdf-lib can embed directly
- * (`embedPng` / `embedJpg`). Non-PNG/JPEG uploads are re-encoded to PNG at
- * load time so this is always true at export time.
- */
-type ImageSource = {
-  id: string;
-  kind: "image";
-  name: string;
-  /** Raw bytes ready for pdf-lib embedJpg/embedPng (already normalized). */
-  embedBytes: Uint8Array;
-  /** Must be image/jpeg or image/png — pdf-lib only embeds those two. */
-  embedMime: "image/jpeg" | "image/png";
-  /** Intrinsic pixel dimensions; used as PDF page size (1px == 1pt). */
-  width: number;
-  height: number;
-};
-
-/**
- * A blank page source. No image bytes — at export time we just call
- * `addPage([width, height])` with nothing drawn on it. Width/height are
- * PDF points; the thumbnail is a simple white-rectangle canvas.
- */
-type BlankSource = {
-  id: string;
-  kind: "blank";
-  name: string;
-  width: number;
-  height: number;
-};
-
-type Source = PdfSource | ImageSource | BlankSource;
 
 // ---------------------------------------------------------------------------
 // File-type classification
@@ -319,17 +298,18 @@ async function renderRotatedThumbnail(
   });
 
   const rotated = rotation === 90 || rotation === 270;
-  const canvas = document.createElement("canvas");
-  canvas.width = rotated ? img.height : img.width;
-  canvas.height = rotated ? img.width : img.height;
-
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Could not create 2D canvas context");
-
-  ctx.translate(canvas.width / 2, canvas.height / 2);
-  ctx.rotate((rotation * Math.PI) / 180);
-  ctx.drawImage(img, -img.width / 2, -img.height / 2);
-  return canvas.toDataURL("image/png");
+  const width = rotated ? img.height : img.width;
+  const height = rotated ? img.width : img.height;
+  return drawAndRead(
+    width,
+    height,
+    (ctx) => {
+      ctx.translate(width / 2, height / 2);
+      ctx.rotate((rotation * Math.PI) / 180);
+      ctx.drawImage(img, -img.width / 2, -img.height / 2);
+    },
+    readDataUrl
+  );
 }
 
 /**
@@ -350,26 +330,6 @@ async function bakeDisplayThumbnail(
   return renderRotatedThumbnail(withEdits, rotation);
 }
 
-/**
- * Scale a decoded image to a thumbnail whose width is at most `targetWidth`
- * (up to intrinsic size — we never upscale raster pixels).
- */
-function bakeImageThumbnailFromDecodedImage(
-  img: HTMLImageElement,
-  targetWidth: number
-): string {
-  const naturalW = img.naturalWidth || img.width;
-  const naturalH = img.naturalHeight || img.height;
-  const thumbScale = Math.min(1, targetWidth / naturalW);
-  const tCanvas = document.createElement("canvas");
-  tCanvas.width = Math.max(1, Math.floor(naturalW * thumbScale));
-  tCanvas.height = Math.max(1, Math.floor(naturalH * thumbScale));
-  const tCtx = tCanvas.getContext("2d");
-  if (!tCtx) throw new Error("Could not create 2D canvas context");
-  tCtx.drawImage(img, 0, 0, tCanvas.width, tCanvas.height);
-  return tCanvas.toDataURL("image/png");
-}
-
 async function bakeImageThumbnailFromSource(
   src: ImageSource,
   targetWidth: number
@@ -383,7 +343,7 @@ async function bakeImageThumbnailFromSource(
       el.onerror = () => reject(new Error("Failed to decode image for thumbnail"));
       el.src = url;
     });
-    return bakeImageThumbnailFromDecodedImage(img, targetWidth);
+    return pictureThumbnail(img, targetWidth);
   } finally {
     URL.revokeObjectURL(url);
   }
@@ -415,32 +375,12 @@ function isPdfjsPasswordException(err: unknown): { incorrect: boolean } | null {
   return null;
 }
 
-/**
- * Read a PDF file, render each page to a thumbnail, and return the source
- * record + page items ready to append to state.
- *
- * `onProgress` receives human-readable progress strings for the loading UI.
- *
- * If the PDF is encrypted, `password` is forwarded to pdf.js. When the
- * document opens successfully under a password, we also round-trip the
- * bytes through @cantoo/pdf-lib (a decrypt-capable pdf-lib fork) and store
- * the *decrypted* bytes, so the export path can embed real PDF pages
- * rather than rasterized images.
- */
-async function loadPdfFile(
-  file: File,
-  onProgress: (message: string) => void,
-  targetWidth: number,
-  password?: string
-): Promise<{ source: PdfSource; pages: PageItem[] }> {
-  const pristine = new Uint8Array(await file.arrayBuffer());
-
-  let doc;
+/** The open document, or an error that a password is missing or wrong. */
+async function openWithPassword(bytes: Uint8Array, password: string): Promise<OpenPdf> {
   try {
-    // pdf.js takes over the bytes it is given, so each attempt gets a copy.
-    doc = await tryPasswordForms(
-      password ?? "",
-      (form) => openPdf(pristine.slice(), form),
+    return await tryPasswordForms(
+      password,
+      (form) => openPdf(copyBytesForPdfjs(bytes), form),
       (err) => isPdfjsPasswordException(err) !== null
     );
   } catch (err) {
@@ -448,113 +388,101 @@ async function loadPdfFile(
     if (pw) throw new PdfPasswordRequiredError(pw.incorrect);
     throw err;
   }
+}
 
-  // For encrypted inputs we can't keep the raw bytes — pdf-lib can't decrypt
-  // at embed time, which would break export. Instead, round-trip through
-  // @cantoo/pdf-lib (a pdf-lib fork that supports both decrypting *and*
-  // encrypting) to produce equivalent unencrypted bytes, and store those.
-  // The rendered document is still a real PDF with text and vectors intact.
-  let storedBytes: Uint8Array = pristine;
-  if (password) {
-    const pdfLib = await import("@cantoo/pdf-lib");
-    storedBytes = await removePdfPassword(pdfLib, pristine, password);
-  }
+/** A copy of a restricted file for its owner. Throws like `openWithPassword`. */
+async function unlockForOwner(file: Uint8Array, password: string): Promise<Uint8Array> {
+  const doc = await openWithPassword(file, password);
+  doc.loadingTask.destroy();
+  const { bytes, isRestricted } = await unlockPdf(await import("@cantoo/pdf-lib"), file, password);
+  if (isRestricted) throw new PdfPasswordRequiredError(true); // it was the user's
+  return bytes;
+}
 
-  const sourceId = genId("src-pdf");
-  const source: PdfSource = {
-    id: sourceId,
-    kind: "pdf",
-    name: file.name,
-    bytes: storedBytes,
-    pageCount: doc.numPages,
-  };
-  const pages: PageItem[] = [];
+/**
+ * Open a PDF and return its source record, its pages and the open document.
+ * The pages have no previews yet; `usePageThumbnails` makes them.
+ *
+ * pdf-lib can't read protected files at export time, so for a file with a
+ * password we keep an unprotected copy. It is still a real PDF, with its text
+ * and drawings intact.
+ */
+async function loadPdfFile(
+  file: File,
+  password?: string
+): Promise<{
+  source: PdfSource;
+  pages: PageItem[];
+  /** Page numbers that can't be read. */
+  damaged: number[];
+  doc: OpenPdf;
+}> {
+  const pristine = new Uint8Array(await file.arrayBuffer());
 
+  const doc = await openWithPassword(pristine, password ?? "");
   try {
-    for (let i = 1; i <= doc.numPages; i++) {
-      onProgress(`Rendering ${file.name} — page ${i} of ${doc.numPages}…`);
-
-      const page = await doc.getPage(i);
-      const baseViewport = page.getViewport({ scale: 1, rotation: 0 });
-      const scale = targetWidth / baseViewport.width;
-      const viewport = page.getViewport({ scale, rotation: 0 });
-
-      const canvas = document.createElement("canvas");
-      canvas.width = Math.max(1, Math.floor(viewport.width));
-      canvas.height = Math.max(1, Math.floor(viewport.height));
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        throw new Error("Could not create 2D canvas context for rendering");
+    checkPageCount(doc.numPages);
+    let bytes: Uint8Array = pristine;
+    let restricted: Uint8Array | undefined;
+    // Files that open without a password can be protected as well.
+    if (password || (await doc.getPermissions())) {
+      try {
+        const pdfLib = await import("@cantoo/pdf-lib");
+        const unlocked = await unlockPdf(pdfLib, pristine, password ?? "");
+        bytes = unlocked.bytes;
+        // Whoever knows the password is trusted, as with bank and payroll PDFs.
+        if (unlocked.isRestricted && !password) restricted = pristine;
+      } catch (err) {
+        if (password) throw err;
+        restricted = pristine; // it can still be viewed
       }
-
-      await page.render({ canvas, canvasContext: ctx, viewport }).promise;
-      const thumbnail = canvas.toDataURL("image/png");
-      page.cleanup();
-
-      // For PDF sources the rendered viewport already includes the page's
-      // own /Rotate, so the "upright" thumbnail width/height tell us the
-      // visible orientation of the page. Pick landscape or portrait based
-      // on that so the preview frame matches the content out of the box.
-      const orientation = defaultOrientation(
-        baseViewport.width,
-        baseViewport.height
-      );
-
+    }
+    const source: PdfSource = {
+      id: genId("src-pdf"),
+      kind: "pdf",
+      name: file.name,
+      bytes,
+      pageCount: doc.numPages,
+      wasProtected: !!password,
+      restricted,
+    };
+    const loaded = await Promise.allSettled(
+      Array.from({ length: doc.numPages }, (_, i) => doc.getPage(i + 1))
+    );
+    const pages: PageItem[] = [];
+    const damaged: number[] = [];
+    loaded.forEach((result, i) => {
+      if (result.status === "rejected") {
+        damaged.push(i + 1);
+        return;
+      }
+      // Includes the page's own /Rotate, so this is how the page looks.
+      const { width, height } = result.value.getViewport({ scale: 1 });
       pages.push({
         id: genId("page"),
-        sourceId,
-        sourcePageIndex: i - 1,
-        sourceLabel: `${file.name} · p.${i}`,
+        sourceId: source.id,
+        sourcePageIndex: i,
+        sourceLabel: `${file.name} · p.${i + 1}`,
         rotation: 0,
-        orientation,
-        baseThumbnail: thumbnail,
-        displayThumbnail: thumbnail,
-        width: baseViewport.width,
-        height: baseViewport.height,
+        orientation: defaultOrientation(width, height),
+        baseThumbnail: "",
+        displayThumbnail: "",
+        thumbnailWidth: 0,
+        width,
+        height,
+        paper: { width, height },
         margin: DEFAULT_MARGIN,
         annotations: [],
       });
-    }
-  } finally {
-    doc.loadingTask.destroy();
-  }
-
-  return { source, pages };
-}
-
-/** Decode image bytes the way the browser shows them. */
-async function decodeImage(
-  bytes: Uint8Array,
-  type: string,
-  name: string
-): Promise<HTMLImageElement> {
-  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
-  try {
-    return await new Promise((resolve, reject) => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () =>
-        reject(new Error(`Could not decode ${name} as an image`));
-      img.src = url;
     });
-  } finally {
-    URL.revokeObjectURL(url);
+    if (pages.length === 0) {
+      throw new Error("the file is damaged and none of its pages can be read");
+    }
+    return { source, pages, damaged, doc };
+  } catch (err) {
+    doc.loadingTask.destroy();
+    throw err;
   }
-}
-
-/** The picture as a plain PNG that pdf-lib can always embed. */
-async function reencodeAsPng(img: HTMLImageElement): Promise<Uint8Array> {
-  const canvas = document.createElement("canvas");
-  canvas.width = img.naturalWidth || img.width;
-  canvas.height = img.naturalHeight || img.height;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Could not create 2D canvas context");
-  ctx.drawImage(img, 0, 0);
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob(resolve, "image/png")
-  );
-  if (!blob) throw new Error("Could not convert the image to PNG");
-  return new Uint8Array(await blob.arrayBuffer());
 }
 
 /**
@@ -584,7 +512,7 @@ async function loadImageFile(
     throw new Error(`Image ${file.name} has zero dimensions`);
   }
 
-  const thumbnail = bakeImageThumbnailFromDecodedImage(img, targetWidth);
+  const thumbnail = pictureThumbnail(img, targetWidth);
 
   let embedBytes: Uint8Array;
   let embedMime: "image/jpeg" | "image/png";
@@ -613,17 +541,7 @@ async function loadImageFile(
     if (stripped) {
       embedBytes = stripped;
     } else {
-      const full = document.createElement("canvas");
-      full.width = naturalW;
-      full.height = naturalH;
-      const ctx = full.getContext("2d");
-      if (!ctx) throw new Error("Could not create 2D canvas context");
-      ctx.drawImage(img, 0, 0);
-      const blob = await new Promise<Blob | null>((resolve) =>
-        full.toBlob(resolve, "image/jpeg", 0.92)
-      );
-      if (!blob) throw new Error("Failed to re-encode oriented JPEG");
-      embedBytes = new Uint8Array(await blob.arrayBuffer());
+      embedBytes = await reencodeAsJpeg(img);
     }
     embedMime = "image/jpeg";
   } else if (nativeType === "image/png") {
@@ -653,6 +571,7 @@ async function loadImageFile(
     orientation: defaultOrientation(naturalW, naturalH),
     baseThumbnail: thumbnail,
     displayThumbnail: thumbnail,
+    thumbnailWidth: targetWidth,
     width: naturalW,
     height: naturalH,
     margin: DEFAULT_MARGIN,
@@ -705,6 +624,7 @@ async function buildPagesFromRenderedPages(
       orientation: defaultOrientation(width, height),
       baseThumbnail: thumbnail,
       displayThumbnail: thumbnail,
+      thumbnailWidth: width,
       width,
       height,
       margin: DEFAULT_MARGIN,
@@ -751,20 +671,155 @@ async function loadTextFile(
   return buildPagesFromRenderedPages(file.name, rendered);
 }
 
+type LoadedFile = {
+  sources: Source[];
+  pages: PageItem[];
+  /** A PDF, still open. */
+  doc?: OpenPdf;
+  /** What the user should know about the file. */
+  warning?: string;
+};
+
+function discardFile(file: LoadedFile) {
+  file.doc?.loadingTask.destroy();
+}
+
 /**
- * Build a blank page sized to the currently selected output paper size.
- * The width/height stored on the source only governs the thumbnail's
- * aspect ratio — the export pipeline draws every blank at the active
- * page size regardless. Caller splices the result into state.
+ * Read any supported file. Throws an error whose message tells the user why
+ * the file could not be added.
+ */
+async function loadFile(
+  file: File,
+  thumbnailWidth: number,
+  onProgress: (message: string) => void,
+  /** Resolves to null when the user skips the file. */
+  askPassword: (name: string, incorrect: boolean) => Promise<string | null>,
+  /** Those of other files, tried before asking. The right one is added. */
+  knownPasswords: Set<string>
+): Promise<LoadedFile> {
+  onProgress(`Loading ${file.name}…`);
+  if (isPdfFile(file)) {
+    let password: string | undefined;
+    let wasTyped = false;
+    const untried = [...knownPasswords];
+    while (true) {
+      try {
+        const { source, pages, damaged, doc } = await loadPdfFile(
+          file,
+          password
+        );
+        const warning =
+          damaged.length > 0
+            ? `damaged pages were left out (${damaged.join(", ")})`
+            : undefined;
+        if (password) knownPasswords.add(password);
+        return { sources: [source], pages, doc, warning };
+      } catch (err) {
+        if (!(err instanceof PdfPasswordRequiredError)) throw err;
+        password = untried.shift();
+        if (password) continue;
+        onProgress(`Waiting for password for ${file.name}…`);
+        const answer = await askPassword(file.name, wasTyped && err.incorrect);
+        if (answer === null) throw new Error("password required, skipped");
+        password = answer;
+        wasTyped = true;
+        onProgress(`Loading ${file.name}…`);
+      }
+    }
+  }
+  if (isSvgFile(file)) {
+    throw new Error(
+      "SVG files aren't supported. Export it as PNG or PDF first"
+    );
+  }
+  if (isImageFile(file)) {
+    const { source, page } = await loadImageFile(file, thumbnailWidth);
+    return { sources: [source], pages: [page] };
+  }
+  if (isDocxFile(file)) return loadDocxFile(file, onProgress);
+  if (isLegacyDocFile(file)) {
+    throw new Error("legacy .doc files aren't supported, save as .docx first");
+  }
+  if (isTextFile(file)) return loadTextFile(file, onProgress);
+  throw new Error("unsupported file type");
+}
+
+type OriginFile = LoadedFile & { origin: FileOrigin };
+
+/** Notes in the sources which file they are from, to recognise it later. */
+async function withOrigin(file: File, loaded: LoadedFile): Promise<OriginFile> {
+  const [first] = loaded.sources;
+  let kind: FileOrigin["kind"] = "image";
+  if (first.kind === "pdf") kind = "pdf";
+  else if (isDocxFile(file)) kind = "docx";
+  else if (isTextFile(file)) kind = "text";
+  const origin: FileOrigin = {
+    name: file.name,
+    size: file.size,
+    kind,
+    print: await fingerprint(file),
+    pageCount: first.kind === "pdf" ? first.pageCount : loaded.sources.length,
+  };
+  const sources = loaded.sources.map((s, part) =>
+    s.kind === "blank" ? s : { ...s, origin: { file: origin, part } }
+  );
+  return { ...loaded, sources, origin };
+}
+
+/** `loaded` with the number of each page in its file. */
+function numberedPages({ sources, pages }: LoadedFile) {
+  const byId = new Map(sources.map((s) => [s.id, s]));
+  return pages.map((page) => ({ page, n: pageInFile(page, byId.get(page.sourceId)!) }));
+}
+
+/**
+ * The document of `list`, made from files that were chosen again. `matches` has
+ * the index in `files` for each file of the list, or -1 if it is missing. Files
+ * that are not in the list go to the end.
+ */
+function restoredPages(
+  list: ChangeList,
+  files: OriginFile[],
+  matches: number[],
+  thumbnailWidth: number
+): { sources: Source[]; pages: PageItem[] } {
+  const sources: Source[] = files.flatMap((file) => file.sources);
+  const numbered = files.map(numberedPages);
+  const pages: PageItem[] = [];
+  for (const { file, n, w, h, rotation, orientation, margin, edits } of list.pages) {
+    let base: PageItem | undefined;
+    if (file === undefined) {
+      const blank = makeBlankPage({ width: w, height: h }, thumbnailWidth);
+      sources.push(blank.source);
+      base = blank.page;
+    } else {
+      base = numbered[matches[file]]?.find((p) => p.n === n)?.page;
+    }
+    if (!base) continue;
+    pages.push({
+      ...base,
+      id: genId("page"), // the same page may be there twice
+      rotation,
+      orientation,
+      margin,
+      annotations: edits.map((edit) => ({ ...edit, id: genId("edit") })),
+    });
+  }
+  const others = files.filter((_, i) => !matches.includes(i));
+  return { sources, pages: [...pages, ...others.flatMap((file) => file.pages)] };
+}
+
+/**
+ * Build a blank page. Caller splices the result into state.
  */
 function makeBlankPage(
-  pageSizeId: PageSizeId,
+  paper: { width: number; height: number },
   targetWidth: number
 ): {
   source: BlankSource;
   page: PageItem;
 } {
-  const { width, height } = PAGE_SIZES[pageSizeId];
+  const { width, height } = paper;
   const thumbnail = makeBlankThumbnail(width, height, targetWidth);
   const sourceId = genId("src-blank");
   const source: BlankSource = {
@@ -778,92 +833,19 @@ function makeBlankPage(
     id: genId("page"),
     sourceId,
     sourcePageIndex: 0,
-    sourceLabel: `Blank page (${pageSizeId})`,
+    sourceLabel: "Blank page",
     rotation: 0,
-    orientation: "portrait",
+    orientation: defaultOrientation(width, height),
     baseThumbnail: thumbnail,
     displayThumbnail: thumbnail,
+    thumbnailWidth: targetWidth,
     width,
     height,
+    paper,
     margin: DEFAULT_MARGIN,
     annotations: [],
   };
   return { source, page };
-}
-
-/**
- * `#rrggbb` → 0..1 channels for pdf-lib's `rgb()`. Annotation colors are
- * always full six-digit hex (see the editor's palette); anything else
- * falls back to black.
- */
-function hexToRgb01(hex: string): { r: number; g: number; b: number } {
-  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
-  if (!m) return { r: 0, g: 0, b: 0 };
-  const n = parseInt(m[1], 16);
-  return {
-    r: ((n >> 16) & 0xff) / 255,
-    g: ((n >> 8) & 0xff) / 255,
-    b: (n & 0xff) / 255,
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Fit-with-rotation helper
-//
-// Given a piece of content (image or embedded PDF page) at its natural
-// upright dimensions, compute the draw parameters required to render it
-// rotated by `totalCwDeg` (clockwise) and centred inside a `pageW × pageH`
-// page while preserving aspect ratio.
-//
-// pdf-lib's `drawImage` / `drawPage` apply the transformation
-// `translate(x, y) → rotate(rotateCcwDeg) → scale(width, height)` to a
-// unit square, so the raw rect [(x, y), (x+width, y), …] is rotated CCW
-// around the (x, y) anchor. We invert the user's CW rotation to CCW and
-// solve for (x, y) so the rotated bounding box lands centred.
-// ---------------------------------------------------------------------------
-function computeFitDraw(
-  contentW: number,
-  contentH: number,
-  pageW: number,
-  pageH: number,
-  totalCwDeg: 0 | 90 | 180 | 270
-): {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  rotateCcwDeg: number;
-} {
-  const rotated90 = totalCwDeg % 180 !== 0;
-  const effW = rotated90 ? contentH : contentW;
-  const effH = rotated90 ? contentW : contentH;
-  const scale = Math.min(pageW / effW, pageH / effH);
-  const w = contentW * scale;
-  const h = contentH * scale;
-  const rotateCcwDeg = (360 - totalCwDeg) % 360;
-
-  let x: number;
-  let y: number;
-  switch (totalCwDeg) {
-    case 90:
-      x = (pageW - h) / 2;
-      y = (pageH + w) / 2;
-      break;
-    case 180:
-      x = (pageW + w) / 2;
-      y = (pageH + h) / 2;
-      break;
-    case 270:
-      x = (pageW + h) / 2;
-      y = (pageH - w) / 2;
-      break;
-    case 0:
-    default:
-      x = (pageW - w) / 2;
-      y = (pageH - h) / 2;
-      break;
-  }
-  return { x, y, width: w, height: h, rotateCcwDeg };
 }
 
 // ---------------------------------------------------------------------------
@@ -977,154 +959,101 @@ function editorRenderWidth(): number {
 }
 
 /**
- * pdf.js may transfer the buffer to its worker via `postMessage`, which
- * detaches the underlying `ArrayBuffer`. Never hand `PdfSource.bytes`
- * directly to `getDocument` — keep the copy stored on the source intact.
+ * Render the upright, unedited page. `pool` keeps files open between pages;
+ * the caller closes them.
  */
-function copyBytesForPdfjs(data: Uint8Array): Uint8Array {
-  return data.slice();
-}
-
-/**
- * Re-render every page's `baseThumbnail` at `targetWidth`, then re-apply
- * content rotation into `displayThumbnail`. Used when the user changes
- * thumbnail zoom so previews stay sharp instead of upscaling a fixed 240px bitmap.
- */
-async function rebuildPagesThumbnails(
-  sources: Source[],
-  pages: PageItem[],
-  targetWidth: number
-): Promise<PageItem[]> {
-  const byId = new Map(sources.map((s) => [s.id, s]));
-  type PdfDoc = Awaited<ReturnType<typeof openPdf>>;
-  const pdfDocs = new Map<string, PdfDoc>();
-
-  for (const s of sources) {
-    if (s.kind === "pdf") {
-      const doc = await openPdf(copyBytesForPdfjs(s.bytes));
-      pdfDocs.set(s.id, doc);
-    }
-  }
-
-  try {
-    return await Promise.all(
-      pages.map(async (p) => {
-        const src = byId.get(p.sourceId);
-        if (!src) return p;
-
-        let base: string;
-        if (src.kind === "pdf") {
-          const doc = pdfDocs.get(src.id);
-          if (!doc) return p;
-          const page = await doc.getPage(p.sourcePageIndex + 1);
-          const baseViewport = page.getViewport({ scale: 1, rotation: 0 });
-          const scale = targetWidth / baseViewport.width;
-          const viewport = page.getViewport({ scale, rotation: 0 });
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.floor(viewport.width));
-          canvas.height = Math.max(1, Math.floor(viewport.height));
-          const ctx = canvas.getContext("2d");
-          if (!ctx) throw new Error("Could not create 2D canvas context");
-          await page.render({ canvas, canvasContext: ctx, viewport }).promise;
-          base = canvas.toDataURL("image/png");
-          page.cleanup();
-        } else if (src.kind === "image") {
-          base = await bakeImageThumbnailFromSource(src, targetWidth);
-        } else {
-          base = makeBlankThumbnail(src.width, src.height, targetWidth);
-        }
-
-        const displayThumbnail = await bakeDisplayThumbnail(
-          base,
-          p.annotations,
-          p.rotation
-        );
-
-        return { ...p, baseThumbnail: base, displayThumbnail };
-      })
-    );
-  } finally {
-    for (const doc of pdfDocs.values()) {
-      doc.loadingTask.destroy();
-    }
-  }
-}
-
-/**
- * Pull plain text from every page in display order using pdf.js. PDF pages
- * use `getTextContent`; image and blank pages produce short placeholders so
- * the output still aligns with the grid.
- */
-async function extractDocumentTextFromPages(
-  sources: Source[],
-  pages: PageItem[]
+async function renderBaseThumbnail(
+  src: Source,
+  pageIndex: number,
+  targetWidth: number,
+  pool: PdfPool
 ): Promise<string> {
-  const byId = new Map(sources.map((s) => [s.id, s]));
-  type PdfDoc = Awaited<ReturnType<typeof openPdf>>;
-  const pdfDocs = new Map<string, PdfDoc>();
-
-  for (const s of sources) {
-    if (s.kind === "pdf") {
-      const doc = await openPdf(copyBytesForPdfjs(s.bytes));
-      pdfDocs.set(s.id, doc);
-    }
+  if (src.kind === "image") return bakeImageThumbnailFromSource(src, targetWidth);
+  if (src.kind === "blank") {
+    return makeBlankThumbnail(src.width, src.height, targetWidth);
   }
-
-  try {
-    const parts: string[] = [];
-    for (let i = 0; i < pages.length; i++) {
-      const p = pages[i]!;
-      const displayNum = i + 1;
-      const src = byId.get(p.sourceId);
-      if (!src) {
-        parts.push(`--- Page ${displayNum} ---\n[Unknown source]`);
-        continue;
-      }
-      if (src.kind === "pdf") {
-        const doc = pdfDocs.get(src.id);
-        if (!doc) {
-          parts.push(`--- Page ${displayNum} ---\n[Could not open PDF]`);
-          continue;
-        }
-        const pdfPage = await doc.getPage(p.sourcePageIndex + 1);
-        const textContent = await pdfPage.getTextContent();
-        const raw = textContent.items
-          .map((item) => ("str" in item ? item.str : ""))
-          .join("");
-        const pageText = raw.replace(/\u00a0/g, " ").trim();
-        pdfPage.cleanup();
-        parts.push(
-          `--- Page ${displayNum} ---\n${
-            pageText.length > 0
-              ? pageText
-              : "[No text layer on this page]"
-          }`
-        );
-      } else if (src.kind === "image") {
-        parts.push(
-          `--- Page ${displayNum} ---\n[No text on this page — image]`
-        );
-      } else {
-        parts.push(`--- Page ${displayNum} ---\n[Blank page]`);
-      }
-    }
-    return parts.join("\n\n");
-  } finally {
-    for (const doc of pdfDocs.values()) {
-      doc.loadingTask.destroy();
-    }
-  }
+  const doc = await pool.get(src.id, () => openPdf(copyBytesForPdfjs(src.bytes)));
+  return takeDataUrl(await renderPdfPage(doc, pageIndex, targetWidth));
 }
 
 /**
- * Metadata that callers can set on the exported PDF. All fields are
- * optional; empty strings are skipped so we don't clobber pdf-lib defaults.
+ * Render a high-resolution upright bitmap of a page for the fullscreen
+ * editor (grid thumbnails are too small to edit against). Same rendering
+ * paths as the thumbnail pipeline, at `editorRenderWidth()`.
  */
-type PdfMetadata = {
-  title: string;
-  author: string;
-  subject: string;
-};
+async function renderEditorImage(
+  src: Source,
+  page: PageItem
+): Promise<EditorPageImage> {
+  let dataUrl: string;
+  let uprightWidth: number;
+  let uprightHeight: number;
+
+  if (src.kind === "pdf") {
+    const doc = await openPdf(copyBytesForPdfjs(src.bytes));
+    try {
+      const canvas = await renderPdfPage(
+        doc,
+        page.sourcePageIndex,
+        editorRenderWidth()
+      );
+      uprightWidth = canvas.width;
+      uprightHeight = canvas.height;
+      dataUrl = takeDataUrl(canvas); // last, it empties the canvas
+    } finally {
+      doc.loadingTask.destroy();
+    }
+  } else if (src.kind === "image") {
+    dataUrl = await bytesToDataUrl(src.embedBytes, src.embedMime);
+    uprightWidth = src.width;
+    uprightHeight = src.height;
+  } else {
+    dataUrl = makeBlankThumbnail(
+      src.width,
+      src.height,
+      editorRenderWidth()
+    );
+    uprightWidth = src.width;
+    uprightHeight = src.height;
+  }
+
+  // The editor shows the page at its current display rotation; the
+  // upright dims still describe the annotation coordinate space.
+  const displayUrl = await renderRotatedThumbnail(dataUrl, page.rotation);
+  return { displayUrl, uprightWidth, uprightHeight };
+}
+
+/** Render the part `crop` of the page as the editor shows it. */
+async function renderRegion(
+  doc: OpenPdf,
+  page: PageItem,
+  crop: NormRect,
+  pixelWidth: number
+): Promise<string> {
+  const pdfPage = await doc.getPage(page.sourcePageIndex + 1);
+  // `rotation` is absolute in pdf.js, so add the page's own rotation.
+  const rotation = (pdfPage.rotate + page.rotation) % 360;
+  const base = pdfPage.getViewport({ scale: 1, rotation });
+  const fullWidth = Math.min(12000, pixelWidth / Math.max(0.01, crop.w));
+  const viewport = pdfPage.getViewport({
+    scale: fullWidth / base.width,
+    rotation,
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(viewport.width * crop.w));
+  canvas.height = Math.max(1, Math.round(viewport.height * crop.h));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Could not create 2D canvas context");
+  // pdf.js always paints the full page; shifting the transform makes
+  // the canvas act as a window onto the crop.
+  ctx.translate(
+    -Math.round(viewport.width * crop.x),
+    -Math.round(viewport.height * crop.y)
+  );
+  await drawPdfPage(pdfPage, { canvas, canvasContext: ctx, viewport });
+  pdfPage.cleanup();
+  return takeDataUrl(canvas);
+}
 
 const EMPTY_METADATA: PdfMetadata = { title: "", author: "", subject: "" };
 
@@ -1151,12 +1080,141 @@ type HistorySnapshot = {
   pages: PageItem[];
   selectedIds: Set<string>;
   selectionAnchor: string | null;
+  /**
+   * Options that belong to one document and start afresh with the next. Only
+   * entries of steps that reset them have them, and the one that undo or redo
+   * makes in exchange.
+   */
+  settings?: ExportSettings;
+  /** Set on the entry from before this load added its first page. */
+  load?: FileLoad;
+  /** Files were still being added, and that was stopped. */
+  isIncomplete?: boolean;
 };
 
-/** Upper bound on retained undo entries. Tuned to keep memory in check even
- * for very large documents; duplicates of PageItem references are cheap but
- * we don't want the list to grow unbounded across a long session. */
-const MAX_HISTORY = 100;
+type ExportSettings = {
+  pageSizeId: PageSizeId;
+  metadata: PdfMetadata;
+  fileName: string;
+  password: string;
+  addPageNumbers: boolean;
+  removeHidden: boolean;
+};
+
+const DEFAULT_SETTINGS: ExportSettings = {
+  pageSizeId: DEFAULT_PAGE_SIZE,
+  metadata: EMPTY_METADATA,
+  fileName: "",
+  password: "",
+  addPageNumbers: false,
+  removeHidden: false,
+};
+
+/** One call of `addFiles`. */
+type FileLoad = {
+  isCancelled: boolean;
+  /** It has an undo entry, which is made with its first page. */
+  isRecorded: boolean;
+  /** The user went back to before it. */
+  isUndone: boolean;
+  /** What could be redone when it was started. Its first page ends that. */
+  oldRedo: ReadonlySet<HistorySnapshot>;
+  /** Where its next pages go, otherwise to the end. */
+  place: Place | undefined;
+  /**
+   * The pages at its start and all that came since, also those that are gone:
+   * a neighbour takes over when the page of `place` is deleted.
+   */
+  order: { id: string }[];
+  /** The pages it has added at a chosen place. */
+  insertedIds: Set<string>;
+  /** Its files for the remembered changes, until all are read. */
+  held: OriginFile[];
+  startedAt: Whereabouts;
+};
+
+/** What the user was looking at. */
+type Whereabouts = {
+  focused: Element | null;
+  scrollY: number;
+  error?: string | null;
+};
+
+const findCard = (id: string) =>
+  document.querySelector<HTMLElement>(`[data-page-id="${CSS.escape(id)}"]`);
+
+const focusPage = (page: PageItem | undefined) =>
+  page && findCard(page.id)?.focus({ preventScroll: true });
+
+/** For a message above the pages whose pressed button is gone. */
+const focusPageOrAddFiles = () =>
+  (
+    document.querySelector<HTMLElement>("[data-page-id]") ??
+    document.querySelector<HTMLElement>("[data-add-files]")
+  )?.focus({ preventScroll: true });
+
+/** Somebody types there, or has a menu open that closes without the focus. */
+const isInUse = (element: Element | null) =>
+  !!element?.matches("input, textarea, select, [data-open-menu] *");
+
+/** Files dragged over the grid: where they would be inserted. */
+type DropMark = Place & { edge: Edge };
+
+const isSameMark = (a: DropMark | null, b: DropMark | null) =>
+  a?.id === b?.id && a?.edge === b?.edge;
+
+/** Whether all of it can be seen: not under a bar or past the edge of the window. */
+function isInView(element: Element): boolean {
+  const { left, width, top, bottom } = element.getBoundingClientRect();
+  return [top + 1, bottom - 1].every((y) =>
+    element.contains(document.elementFromPoint(left + width / 2, y))
+  );
+}
+
+/** Whether both would give the same download. Previews don't matter. */
+function hasSameContent(a: PageItem[], b: PageItem[]): boolean {
+  const same = (p: PageItem, q: PageItem) =>
+    p.id === q.id &&
+    p.rotation === q.rotation &&
+    p.orientation === q.orientation &&
+    p.margin === q.margin &&
+    p.annotations === q.annotations;
+  return a.length === b.length && a.every((p, i) => same(p, b[i]));
+}
+
+/** What the user should check in a finished download, or "" if nothing. */
+function exportWarnings(built: {
+  incompleteFiles: string[];
+  filesAsPictures: string[];
+  damagedPictures: string[];
+}): string {
+  const { incompleteFiles, filesAsPictures, damagedPictures } = built;
+  const warnings: string[] = [];
+  if (incompleteFiles.length > 0) {
+    warnings.push(
+      `Some form text or markings in ${incompleteFiles.join(", ")} could not be included in the download. Check the result before you use it.`
+    );
+  }
+  if (filesAsPictures.length > 0) {
+    warnings.push(
+      `Some pages of ${filesAsPictures.join(", ")} were saved as pictures, because parts of the file can't be read. They look the same, but their text can't be selected.`
+    );
+  }
+  if (damagedPictures.length > 0) {
+    warnings.push(
+      `Some pictures in ${damagedPictures.join(", ")} are damaged and may be missing in the download. Check the result before you use it.`
+    );
+  }
+  return warnings.join("\n");
+}
+
+const NOTHING_SAVED = "Cancelled. Nothing was saved.";
+const LOST_OPTIONS = "Turned off together with the old pages:";
+const PASSWORD_NOT_KEPT =
+  "The export password was not kept. If you need one, set it again under Options.";
+const STOPPED_FILES =
+  "Removing the pages also stopped files that were still being added. Add them again if you need them.";
+const ADD_FILES_ERROR = "Some files could not be added:";
 
 export default function PdfEditor() {
   // -------------------------------------------------------------------------
@@ -1177,8 +1235,23 @@ export default function PdfEditor() {
     resolve: (password: string | null) => void;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // It sits above the pages, so it may be far off screen.
+    if (error) errorRef.current?.scrollIntoView({ block: "center" });
+  }, [error]);
   const [isExporting, setIsExporting] = useState(false);
+  /** Of a download that takes long, otherwise null. */
+  const [exportPercent, setExportPercent] = useState<number | null>(null);
+  const [isUnlockedNoticeRead, setIsUnlockedNoticeRead] = useState(false);
+  const exportAbortRef = useRef<AbortController>(undefined);
+  /** What a screen reader says about changes that can only be seen. */
+  const [announcement, setAnnouncement] = useState("");
+  const announce = (message: string) =>
+    setAnnouncement((shown) => nextSpoken(shown, message));
   const [isDragOverDrop, setIsDragOverDrop] = useState(false);
+  /** Null: files that are dropped now go to the end. */
+  const [dropMark, setDropMark] = useState<DropMark | null>(null);
   // The dismissible marketing banner at the top of the page. Once closed it
   // stays closed for the session (no persistence — a reload brings it back).
   const [showAdobeBanner, setShowAdobeBanner] = useState(true);
@@ -1197,21 +1270,14 @@ export default function PdfEditor() {
    */
   const [selectionAnchor, setSelectionAnchor] = useState<string | null>(null);
 
-  const [zoomId, setZoomId] = useState<ZoomLevelId>("md");
+  /** Null until the user picks one: medium, which is smaller on phones. */
+  const [chosenZoomId, setChosenZoomId] = useState<ZoomLevelId | null>(null);
   const isMobileViewport = useIsMobileViewport();
-
-  useEffect(() => {
-    setZoomId((prev) => {
-      let next = normalizeZoomId(prev, isMobileViewport);
-      // Mobile labels: S=xxs, M=sm, L=md. Default desktop "M" (md) would show
-      // as "L" on mobile; map that case to sm so the default is M on mobile.
-      // Skip when `prev` was lg/xl (normalized to md) so large stays L.
-      if (isMobileViewport && prev === "md" && next === "md") {
-        next = "sm";
-      }
-      return next === prev ? prev : next;
-    });
-  }, [isMobileViewport]);
+  const zoomId = chosenZoomId
+    ? normalizeZoomId(chosenZoomId, isMobileViewport)
+    : isMobileViewport
+      ? "sm"
+      : "md";
 
   const [pageSizeId, setPageSizeId] = useState<PageSizeId>(DEFAULT_PAGE_SIZE);
   const [metadata, setMetadata] = useState<PdfMetadata>(EMPTY_METADATA);
@@ -1227,137 +1293,299 @@ export default function PdfEditor() {
    * opens with it, without restrictions (see `src/lib/pdf-password.ts`).
    */
   const [password, setPassword] = useState("");
-  /** Counts downloads stopped by the password; each opens its field. */
+  /** Goes up when the password needs a change; each time opens its field. */
   const [passwordRequests, setPasswordRequests] = useState(0);
   /**
    * When true, every exported page gets its 1-based number stamped
    * bottom-center (export-time only — thumbnails don't preview it).
    */
   const [addPageNumbers, setAddPageNumbers] = useState(false);
+  /** Save pages as pictures, so that nothing invisible stays in the file. */
+  const [removeHidden, setRemoveHidden] = useState(false);
+  const settingsRef = useRef(DEFAULT_SETTINGS);
+  useEffect(() => {
+    settingsRef.current = {
+      pageSizeId,
+      metadata,
+      fileName,
+      password,
+      addPageNumbers,
+      removeHidden,
+    };
+  }, [pageSizeId, metadata, fileName, password, addPageNumbers, removeHidden]);
   const [extractTextDialog, setExtractTextDialog] =
     useState<ExtractTextDialogState | null>(null);
+  const [isSplitDialogOpen, setIsSplitDialogOpen] = useState(false);
   /** Invalidates async extract when the dialog is dismissed mid-flight. */
   const extractTextGenRef = useRef(0);
   /** Page currently open in the fullscreen content editor. `null` = closed. */
   const [editingPageId, setEditingPageId] = useState<string | null>(null);
-  const editingPageIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    editingPageIdRef.current = editingPageId;
-  }, [editingPageId]);
+  const [editingHistory, setEditingHistory] =
+    useState<PageAnnotationHistory | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  /** Where the files chosen in the open file dialog go. */
+  const pickedPlaceRef = useRef<Place>(undefined);
+  const gridRef = useRef<HTMLDivElement>(null);
+  /**
+   * The current pages and sources, even if React has not rendered them yet:
+   * files arrive at any moment, and a click that starts from the list on
+   * screen would drop them. So nothing else may call the two setters.
+   */
   const pagesRef = useRef<PageItem[]>([]);
   const sourcesRef = useRef<Source[]>([]);
+  const changePages = (change: (pages: PageItem[]) => PageItem[]) => {
+    pagesRef.current = change(pagesRef.current);
+    setPages(pagesRef.current);
+  };
+  const changeSources = (change: (sources: Source[]) => Source[]) => {
+    sourcesRef.current = change(sourcesRef.current);
+    setSources(sourcesRef.current);
+  };
+  /**
+   * The pages in the order without the user's moves. Pages that are gone stay
+   * in it: undo can bring them back, and it is no part of the undo steps.
+   */
+  const originalRef = useRef<{ id: string }[]>([]);
+  const [original, setOriginal] = useState<{ id: string }[]>([]);
+  /** One per `addFiles` call that is still waiting or running. */
+  const activeLoadsRef = useRef(new Set<FileLoad>());
+  const addToOriginal = (added: PageItem[], places: Place[]) => {
+    const ids = added.map(({ id }) => ({ id }));
+    originalRef.current = insertPages(originalRef.current, ids, places);
+    for (const load of activeLoadsRef.current) {
+      load.order = insertPages(load.order, ids, places);
+    }
+    setOriginal(originalRef.current);
+  };
   const selectedIdsRef = useRef<Set<string>>(new Set());
   const selectionAnchorRef = useRef<string | null>(null);
-  const pageSizeIdRef = useRef<PageSizeId>(DEFAULT_PAGE_SIZE);
 
-  useEffect(() => {
-    pagesRef.current = pages;
-  }, [pages]);
-  useEffect(() => {
-    sourcesRef.current = sources;
-  }, [sources]);
   useEffect(() => {
     selectedIdsRef.current = selectedIds;
   }, [selectedIds]);
   useEffect(() => {
     selectionAnchorRef.current = selectionAnchor;
   }, [selectionAnchor]);
-  useEffect(() => {
-    pageSizeIdRef.current = pageSizeId;
-  }, [pageSizeId]);
+
+  useEffect(() => stopZoomIntoFields(), []);
+  useEffect(() => void removeOldExports(), []);
 
   // Fetch what Download needs as soon as there is work to lose. A lost
   // connection or a new version on the server can then no longer prevent it.
   const hasWork = pages.length > 0;
   useEffect(() => {
-    if (hasWork) import("@cantoo/pdf-lib").catch(() => {});
+    if (hasWork) preloadPdfLib();
   }, [hasWork]);
 
-  /** Cancels stale thumbnail re-renders when the user changes zoom quickly. */
-  const thumbnailRebuildGen = useRef(0);
-
-  useEffect(() => {
-    if (pagesRef.current.length === 0) return;
-    const gen = ++thumbnailRebuildGen.current;
-    const targetWidth = thumbnailTargetWidthForZoom(zoomId, isMobileViewport);
-    void (async () => {
-      try {
-        const next = await rebuildPagesThumbnails(
-          sourcesRef.current,
-          pagesRef.current,
-          targetWidth
-        );
-        if (gen !== thumbnailRebuildGen.current) return;
-        setPages(next);
-      } catch (e) {
-        console.error("Failed to re-render thumbnails for zoom", e);
-      }
-    })();
-  }, [zoomId, isMobileViewport]);
+  /** PDFs kept open while thumbnails are rendered. */
+  const [previewPool] = useState(() => createPdfPool());
+  usePageThumbnails({
+    pages,
+    width: thumbnailTargetWidthForZoom(zoomId, isMobileViewport),
+    renderBase: (page, width) => {
+      const src = sourcesRef.current.find((s) => s.id === page.sourceId);
+      if (!src) return Promise.resolve(page.baseThumbnail);
+      return orGiveUp(
+        renderBaseThumbnail(src, page.sourcePageIndex, width, previewPool)
+      ).catch((err) => {
+        previewPool.close(src.id); // its worker may be dead
+        throw err;
+      });
+    },
+    bake: bakeDisplayThumbnail,
+    update: changePages,
+    onSourceDone: previewPool.close,
+    onIdle: previewPool.closeAll,
+  });
 
   // -------------------------------------------------------------------------
   // History (undo / redo)
   //
   // We track history via refs because most mutating callbacks read their
   // "current" value from the parallel `*Ref` values above; rendering only
-  // needs to know whether each stack is non-empty, which `historyVersion`
-  // bumps whenever either stack changes.
+  // needs to know whether each stack is non-empty.
   // -------------------------------------------------------------------------
+  /**
+   * Per-page fine-grained edit history, keyed by page id. Lives here (not
+   * in the editor component) so closing and reopening the editor keeps the
+   * full undo/redo stacks for every page. Cleared by Reset / Clear.
+   */
+  const annotationHistoryRef = useRef(
+    new Map<string, PageAnnotationHistory>()
+  );
+
   const pastRef = useRef<HistorySnapshot[]>([]);
   const futureRef = useRef<HistorySnapshot[]>([]);
-  const [historyVersion, setHistoryVersion] = useState(0);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  /** Add an undo or redo step. Old ones lose their previews, see `undo-memory.ts`. */
+  const pushStep = (steps: HistorySnapshot[], step: HistorySnapshot) => {
+    steps.push(step);
+    const old = steps.at(-1 - STEPS_WITH_PREVIEWS);
+    if (old) old.pages = withoutPreviews(old.pages);
+  };
+  const historyChanged = () => {
+    setCanUndo(pastRef.current.length > 0);
+    setCanRedo(futureRef.current.length > 0);
+  };
 
-  const takeSnapshot = useCallback(
-    (): HistorySnapshot => ({
-      sources: sourcesRef.current,
-      pages: pagesRef.current,
-      selectedIds: new Set(selectedIdsRef.current),
-      selectionAnchor: selectionAnchorRef.current,
-    }),
-    []
-  );
+  /** Above what is already shown, so that no message replaces another. */
+  const addMessage = (message: string) =>
+    setError((prev) => {
+      if (prev?.includes(message)) return prev;
+      return prev ? `${message}\n\n${prev}` : message;
+    });
+
+  const dropMessage = (message: string) =>
+    setError((prev) => {
+      const others = prev?.split("\n\n").filter((part) => part !== message);
+      return others?.join("\n\n") || null;
+    });
+
+  /** The password changes, so the message of a stopped download goes. */
+  const dropPasswordMessage = (oldPassword: string) => {
+    const problem = passwordProblem(oldPassword);
+    if (problem) dropMessage(problem);
+  };
+
+  const takeSnapshot = (): HistorySnapshot => ({
+    sources: sourcesRef.current,
+    pages: pagesRef.current,
+    selectedIds: new Set(selectedIdsRef.current),
+    selectionAnchor: selectionAnchorRef.current,
+  });
 
   /**
    * Push the current state onto the undo stack and clear the redo stack.
    * Must be called BEFORE the mutation (synchronously, not inside a
    * setState updater) so the snapshot reflects the pre-change state.
    */
-  const pushHistory = useCallback(() => {
-    pastRef.current.push(takeSnapshot());
-    if (pastRef.current.length > MAX_HISTORY) {
-      pastRef.current.splice(0, pastRef.current.length - MAX_HISTORY);
-    }
-    futureRef.current = [];
-    setHistoryVersion((v) => v + 1);
-  }, [takeSnapshot]);
+  const pushHistory = (extra?: Partial<HistorySnapshot>) => {
+    pushStep(pastRef.current, { ...takeSnapshot(), ...extra });
+    // Steps undone while a file was loading can still be redone.
+    const { load } = extra ?? {};
+    futureRef.current = load
+      ? futureRef.current.filter((snap) => !load.oldRedo.has(snap))
+      : [];
+    pastRef.current = stepsWithinLimit(pastRef.current, [
+      takeSnapshot(),
+      ...futureRef.current,
+    ]);
+    historyChanged();
+  };
 
-  const applySnapshot = useCallback((snap: HistorySnapshot) => {
-    setSources(snap.sources);
-    setPages(snap.pages);
+  /** Before pages go: the focus must not disappear with their buttons. */
+  const focusPageAfter = (ids: ReadonlySet<string>) => {
+    if (document.activeElement === document.body) return;
+    const all = pagesRef.current;
+    const first = all.findIndex((p) => ids.has(p.id));
+    const next =
+      all.slice(first).find((p) => !ids.has(p.id)) ?? all[first - 1];
+    focusPage(next);
+  };
+
+  const applySnapshot = (snap: HistorySnapshot) => {
+    // The page editor's own undo steps no longer fit pages whose edits change.
+    const editsBefore = new Map(
+      pagesRef.current.map((p) => [p.id, p.annotations])
+    );
+    for (const p of snap.pages) {
+      if (editsBefore.get(p.id) !== p.annotations) {
+        annotationHistoryRef.current.delete(p.id);
+      }
+    }
+    // A new page has the focus, and may be about to go.
+    const kept = new Set(snap.pages.map((p) => p.id));
+    const gone = [...editsBefore.keys()].filter((id) => !kept.has(id));
+    const cell = [...(gridRef.current?.children ?? [])].find((c) => c.contains(document.activeElement));
+    const focused = cell?.querySelector<HTMLElement>("[data-page-id]")?.dataset.pageId;
+    if (focused && gone.includes(focused)) focusPageAfter(new Set(gone));
+    // The bar with the actions goes together with the selection.
+    if (
+      snap.selectedIds.size === 0 &&
+      document.activeElement?.closest("[data-selection-bar]")
+    ) {
+      const stays = pagesRef.current.filter((p) => kept.has(p.id));
+      focusPage(stays.find((p) => selectedIdsRef.current.has(p.id)) ?? stays[0]);
+    }
+    if (snap.settings) applySettings(snap.settings);
+    changeSources(() => snap.sources);
+    changePages((shown) => withPreviewsOf(snap.pages, shown));
     setSelectedIds(new Set(snap.selectedIds));
     setSelectionAnchor(snap.selectionAnchor);
-  }, []);
+  };
 
-  const undo = useCallback(() => {
-    const prev = pastRef.current.pop();
-    if (!prev) return;
-    futureRef.current.push(takeSnapshot());
-    applySnapshot(prev);
-    setHistoryVersion((v) => v + 1);
-  }, [applySnapshot, takeSnapshot]);
+  const applySettings = (settings: ExportSettings) => {
+    dropPasswordMessage(settingsRef.current.password);
+    settingsRef.current = settings; // an undo may come before the next render
+    setPageSizeId(settings.pageSizeId);
+    setMetadata(settings.metadata);
+    setFileName(settings.fileName);
+    setPassword(settings.password);
+    setAddPageNumbers(settings.addPageNumbers);
+    setRemoveHidden(settings.removeHidden);
+  };
 
-  const redo = useCallback(() => {
-    const next = futureRef.current.pop();
-    if (!next) return;
-    pastRef.current.push(takeSnapshot());
-    applySnapshot(next);
-    setHistoryVersion((v) => v + 1);
-  }, [applySnapshot, takeSnapshot]);
+  /** Say which protection the next download no longer has. */
+  const reportLostOptions = (
+    before: (ExportSettings | undefined)[],
+    now: ExportSettings
+  ) => {
+    const lost = [
+      !now.password && before.some((s) => s?.password) && "export password",
+      !now.removeHidden &&
+        before.some((s) => s?.removeHidden) &&
+        "“Remove hidden content”",
+    ].filter(Boolean);
+    // An older message may be about options that undo has just brought back.
+    setError((prev) => {
+      const others = prev
+        ?.split("\n\n")
+        .filter((part) => !part.startsWith(LOST_OPTIONS));
+      return others?.join("\n\n") || null;
+    });
+    if (lost.length > 0) {
+      addMessage(
+        `${LOST_OPTIONS} ${lost.join(" and ")}. If these pages need that, set it again under Options.`
+      );
+    }
+  };
 
-  const canUndo = historyVersion >= 0 && pastRef.current.length > 0;
-  const canRedo = historyVersion >= 0 && futureRef.current.length > 0;
+  /** Swap the current state for the last one in `from`. */
+  const step = (
+    from: RefObject<HistorySnapshot[]>,
+    to: RefObject<HistorySnapshot[]>
+  ) => {
+    const target = from.current.pop();
+    if (!target) return;
+    pushStep(to.current, {
+      ...takeSnapshot(),
+      settings: target.settings && settingsRef.current,
+      load: target.load,
+    });
+    if (target.load) target.load.isUndone = from === pastRef;
+    if (target.settings) {
+      // Without pages it is said when the next file is added.
+      const before = target.pages.length > 0 ? [settingsRef.current] : [];
+      reportLostOptions(before, target.settings);
+    }
+    dropMessage(STOPPED_FILES); // the pages may be gone again
+    if (target.isIncomplete) addMessage(STOPPED_FILES);
+    applySnapshot(target);
+    historyChanged();
+    announce(from === pastRef ? "Undone." : "Redone.");
+  };
+  const undo = () => step(pastRef, futureRef);
+  const redo = () => step(futureRef, pastRef);
+
+  /** For the buttons shown without pages: they disappear with a click. */
+  const bringPagesBack = (change: () => void) => {
+    flushSync(change);
+    document
+      .querySelector<HTMLElement>("[data-page-id]")
+      ?.focus({ preventScroll: true });
+  };
 
   // Separate sensors for mouse vs touch so mobile users can still scroll
   // the page with a finger drag: touch activates the sort only on a
@@ -1374,129 +1602,288 @@ export default function PdfEditor() {
     }),
     useSensor(KeyboardSensor, {
       coordinateGetter: sortableKeyboardCoordinates,
+      // Enter is left out of `start` because it selects the page.
+      keyboardCodes: {
+        start: ["Space"],
+        end: ["Space", "Enter"],
+        cancel: ["Escape"],
+      },
     })
   );
 
   // -------------------------------------------------------------------------
+  // Changes from before the browser closed the tab (see "Remembering the
+  // changes" below)
+  // -------------------------------------------------------------------------
+
+  /** What was found at the start. Offered until files are added. */
+  const [offer, setOffer] = useState(() =>
+    isNativePlatform() ? null : storedChanges()
+  );
+  const offerRef = useRef(offer);
+  /** Files chosen for it, as long as others are missing. */
+  const heldFilesRef = useRef<OriginFile[]>([]);
+  const [missingFiles, setMissingFiles] = useState<string[]>([]);
+  /** Files chosen for it that all belong to another document. */
+  const [otherFiles, setOtherFiles] = useState<OriginFile[]>([]);
+  /** The changes were applied; the files that may not be the same as before. */
+  const [backNote, setBackNote] = useState<string[] | null>(null);
+  const endOffer = () => {
+    offerRef.current = null;
+    heldFilesRef.current = [];
+    setOffer(null);
+    setMissingFiles([]);
+    setOtherFiles([]);
+  };
+  const deleteOffer = () => {
+    endOffer();
+    forgetChanges();
+  };
+
+  // -------------------------------------------------------------------------
   // Loading new files
   // -------------------------------------------------------------------------
-  const addFiles = async (fileList: FileList | File[]) => {
+
+  /** Loads run one after the other, so files keep the order they came in. */
+  const loadQueueRef = useRef(Promise.resolve());
+  /** Answers the last question for a password, on screen or about to be. */
+  const answerPromptRef = useRef<(password: string | null) => void>(undefined);
+
+  const stopLoading = () => {
+    for (const load of activeLoadsRef.current) load.isCancelled = true;
+    activeLoadsRef.current.clear();
+    // New files must not wait for the one that is still being read.
+    loadQueueRef.current = Promise.resolve();
+    answerPromptRef.current?.(null);
+    setIsLoading(false);
+    setLoadingMessage("");
+  };
+
+  /** Files that were already added stay. */
+  const cancelLoading = () => {
+    flushSync(stopLoading);
+    announce("Stopped adding files.");
+    // The pressed button is gone.
+    document
+      .querySelector<HTMLElement>("[data-add-files]")
+      ?.focus({ preventScroll: true });
+  };
+
+  const newLoad = (startedAt: Whereabouts, place?: Place): FileLoad => ({
+    isCancelled: false,
+    isRecorded: false,
+    isUndone: false,
+    oldRedo: new Set(futureRef.current),
+    place,
+    order: pagesRef.current.map(({ id }) => ({ id })),
+    insertedIds: new Set(),
+    held: [],
+    startedAt,
+  });
+
+  /** Without a `place` the pages go to the end. */
+  const addFiles = (fileList: FileList | File[], place?: Place) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
-
-    // Record the pre-load state once for the whole batch — undoing a
-    // drag-and-drop of 5 files should step back to the state before any
-    // of them were added, not page-by-page.
-    pushHistory();
-
-    setError(null);
+    const startedAt = whereabouts();
+    if (activeLoadsRef.current.size === 0) {
+      setError(null);
+      startedAt.error = null; // the same message may come again
+      if (pagesRef.current.length === 0) knownPasswordsRef.current.clear();
+    }
     setIsLoading(true);
+    if (offerRef.current && isTooOld(offerRef.current)) deleteOffer();
+    const load = newLoad(startedAt, place);
+    activeLoadsRef.current.add(load);
+    loadQueueRef.current = loadQueueRef.current.then(async () => {
+      if (load.isCancelled) return;
+      await loadFiles(files, load);
+      if (!activeLoadsRef.current.delete(load)) return; // cancelled meanwhile
+      if (activeLoadsRef.current.size === 0) {
+        setIsLoading(false);
+        setLoadingMessage("");
+      }
+    });
+  };
 
-    const failures: string[] = [];
+  /** Whether the user cleared or went back, so nothing more may be added. */
+  const isStopped = (load: FileLoad) => {
+    if (load.isUndone && !load.isCancelled) {
+      load.isCancelled = true;
+      addMessage("Adding files was undone, so the remaining ones were not added.");
+    }
+    return load.isCancelled;
+  };
+
+  /** Add what was read from one file, unless the load was stopped. */
+  const appendPages = (
+    load: FileLoad,
+    newSources: Source[],
+    newPages: PageItem[]
+  ) => {
+    if (isStopped(load)) return;
+    // One undo step for the whole batch, made only once there is something
+    // to undo. Steps that can be redone stay, and get the new pages as well.
+    if (!load.isRecorded) {
+      // The options of removed pages must not reach a new document unseen.
+      const isNewDocument = pagesRef.current.length === 0;
+      const settings = settingsRef.current;
+      // Clear and undo have already reset them, but their steps have the old
+      // ones. `pushHistory` drops the redo steps, so look before that.
+      const before = [
+        settings,
+        pastRef.current.at(-1)?.settings,
+        futureRef.current.at(-1)?.settings,
+      ];
+      pushHistory({ load, settings: isNewDocument ? settings : undefined });
+      load.isRecorded = true;
+      load.oldRedo = new Set(); // or the steps it ended would stay in memory
+      if (isNewDocument) {
+        changeSources(() => []); // the undo steps still have the old ones
+        applySettings(DEFAULT_SETTINGS);
+        reportLostOptions(before, DEFAULT_SETTINGS);
+        setIsUnlockedNoticeRead(false);
+        setBackNote(null);
+      }
+    }
+    // The user may have made changes since this batch began. Undoing those
+    // must not remove files that arrived later.
+    const later = pastRef.current.slice(
+      pastRef.current.findIndex((snap) => snap.load === load) + 1
+    );
+    const places = load.place ? placesAround(load.order, load.place) : [];
+    for (const snap of [...later, ...futureRef.current]) {
+      snap.sources = [...snap.sources, ...newSources];
+      snap.pages = insertPages(snap.pages, newPages, places);
+    }
+    const add = () => {
+      changeSources((prev) => [...prev, ...newSources]);
+      changePages((prev) => insertPages(prev, newPages, places));
+      addToOriginal(newPages, places);
+    };
+    if (places.length === 0) return add();
+
+    // The next file of the batch goes behind this one.
+    const last = newPages.at(-1);
+    if (last) load.place = { id: last.id, side: "after" };
+    const isFirst = load.insertedIds.size === 0;
+    for (const { id } of newPages) load.insertedIds.add(id);
+    flushSync(add);
+    if (isFirst) showInserted(newPages[0].id, load.startedAt);
+  };
+
+  const whereabouts = (): Whereabouts => ({
+    focused: document.activeElement,
+    scrollY: window.scrollY,
+    error: errorRef.current?.textContent,
+  });
+
+  /**
+   * Go to a page that was inserted in the middle of the document, unless the
+   * user has turned to something else since `before`.
+   */
+  const showInserted = (id: string, before: Whereabouts) => {
+    // The arrow keys and Space go on moving that page.
+    if (gridRef.current?.querySelector("[data-moving]")) return;
+    const now = whereabouts();
+    const hasMovedOn =
+      now.focused !== document.body && now.focused !== before.focused;
+    const card = findCard(id);
+    if (hasMovedOn || isInUse(now.focused) || !card) return;
+    card.focus({ preventScroll: true });
+    // What is wrong with another file must stay in view.
+    const hasNewError = !!now.error && now.error !== before.error;
+    const hasScrolled =
+      Math.abs(now.scrollY - before.scrollY) > window.innerHeight / 2;
+    if (hasNewError || hasScrolled || isInView(card)) return;
+    card.scrollIntoView({ block: "center" });
+  };
+
+  const announceInserted = (ids: ReadonlySet<string>) => {
+    const count = pagesRef.current.filter((p) => ids.has(p.id)).length;
+    const first = pagesRef.current.findIndex((p) => ids.has(p.id)) + 1;
+    if (count === 1) announce(`Inserted as page ${first}.`);
+    if (count > 1) announce(`Inserted ${pagesText(count)}, starting at page ${first}.`);
+  };
+
+  /** Of the files of this document, so that nobody types the same one twice. */
+  const knownPasswordsRef = useRef(new Set<string>());
+
+  const askPassword = async (name: string, incorrect: boolean) => {
+    const answer = await new Promise<string | null>((resolve) => {
+      answerPromptRef.current = resolve;
+      setPasswordPrompt({ fileName: name, incorrect, resolve });
+    });
+    setPasswordPrompt(null);
+    return answer;
+  };
+
+  const loadFiles = async (files: File[], load: FileLoad) => {
+    let addedPages = 0;
+    /** The files are for the remembered changes, which are applied at the end. */
+    const isForOffer = offerRef.current !== null;
+    // Shown at once: after a batch was stopped nobody would hear of it.
+    const reportFailure = (file: File, reason: string) => {
+      if (load.isCancelled) return;
+      const line = `\n• ${file.name}: ${reason}`;
+      setError((prev) => {
+        if (prev?.includes(ADD_FILES_ERROR)) return prev + line;
+        return `${prev ? `${prev}\n\n` : ""}${ADD_FILES_ERROR}${line}`;
+      });
+    };
     const thumbW = thumbnailTargetWidthForZoom(zoomId, isMobileViewport);
 
     for (let i = 0; i < files.length; i++) {
+      if (load.isCancelled) return;
       const file = files[i];
-      const progressPrefix =
-        files.length > 1 ? `(${i + 1}/${files.length}) ` : "";
-      setLoadingMessage(`${progressPrefix}Loading ${file.name}…`);
-
+      const progress = files.length > 1 ? `(${i + 1}/${files.length}) ` : "";
       try {
-        if (isPdfFile(file)) {
-          // Retry loop: if pdf.js reports the file is encrypted, prompt for
-          // a password via the modal and feed it back into `loadPdfFile`.
-          // The user can cancel at any point to skip the file.
-          let password: string | undefined = undefined;
-          let incorrect = false;
-          while (true) {
-            try {
-              const { source, pages: newPages } = await loadPdfFile(
-                file,
-                (msg) => setLoadingMessage(`${progressPrefix}${msg}`),
-                thumbW,
-                password
-              );
-              setSources((prev) => [...prev, source]);
-              setPages((prev) => [...prev, ...newPages]);
-              break;
-            } catch (err) {
-              if (err instanceof PdfPasswordRequiredError) {
-                incorrect = err.incorrect;
-                setLoadingMessage(
-                  `${progressPrefix}Waiting for password for ${file.name}…`
-                );
-                const answer = await new Promise<string | null>((resolve) => {
-                  setPasswordPrompt({
-                    fileName: file.name,
-                    incorrect,
-                    resolve,
-                  });
-                });
-                setPasswordPrompt(null);
-                if (answer === null) {
-                  failures.push(
-                    `${file.name}: password required — skipped`
-                  );
-                  break;
-                }
-                password = answer;
-                setLoadingMessage(`${progressPrefix}Loading ${file.name}…`);
-                continue;
-              }
-              throw err;
-            }
-          }
-        } else if (isSvgFile(file)) {
-          failures.push(
-            `${file.name}: SVG files aren't supported. Export it as PNG or PDF first`
-          );
-        } else if (isImageFile(file)) {
-          const { source, page } = await loadImageFile(file, thumbW);
-          setSources((prev) => [...prev, source]);
-          setPages((prev) => [...prev, page]);
-        } else if (isDocxFile(file)) {
-          const { sources: newSources, pages: newPages } = await loadDocxFile(
-            file,
-            (msg) => setLoadingMessage(`${progressPrefix}${msg}`)
-          );
-          setSources((prev) => [...prev, ...newSources]);
-          setPages((prev) => [...prev, ...newPages]);
-        } else if (isLegacyDocFile(file)) {
-          failures.push(
-            `${file.name}: legacy .doc files aren't supported — save as .docx first`
-          );
-        } else if (isTextFile(file)) {
-          const { sources: newSources, pages: newPages } = await loadTextFile(
-            file,
-            (msg) => setLoadingMessage(`${progressPrefix}${msg}`)
-          );
-          setSources((prev) => [...prev, ...newSources]);
-          setPages((prev) => [...prev, ...newPages]);
-        } else {
-          failures.push(`${file.name}: unsupported file type`);
+        const plain = await loadFile(
+          file,
+          thumbW,
+          (message) => {
+            if (!load.isCancelled) setLoadingMessage(progress + message);
+          },
+          async (name, incorrect) =>
+            isStopped(load) ? null : askPassword(name, incorrect),
+          knownPasswordsRef.current
+        );
+        const loaded = await withOrigin(file, plain);
+        if (load.isCancelled) {
+          discardFile(loaded);
+          return;
         }
+        // The previews are rendered next, and close it when they are done.
+        if (loaded.doc) previewPool.add(loaded.sources[0].id, loaded.doc);
+        if (isForOffer) load.held.push(loaded);
+        else appendPages(load, loaded.sources, loaded.pages);
+        if (!load.isCancelled) addedPages += loaded.pages.length;
+        if (loaded.warning) reportFailure(file, loaded.warning);
       } catch (err) {
         console.error(`Failed to load ${file.name}`, err);
-        failures.push(`${file.name}: ${userMessage(err, "unknown error")}`);
+        reportFailure(file, userMessage(err, "unknown error"));
       }
     }
-
-    setIsLoading(false);
-    setLoadingMessage("");
-    if (failures.length > 0) {
-      setError(
-        `Some files could not be added:\n• ${failures.join("\n• ")}`
-      );
-    }
+    if (load.isCancelled) return;
+    if (isForOffer && addedPages > 0) return applyOffer(load);
+    if (load.insertedIds.size > 0) announceInserted(load.insertedIds);
+    else if (addedPages > 0) announce(`Added ${pagesText(addedPages)}.`);
   };
 
-  const handleFilesSelected = (files: FileList | null) => {
+  const handleFilesSelected = (files: FileList | null, place?: Place) => {
     if (!files || files.length === 0) return;
-    void addFiles(files);
+    addFiles(files, place);
+  };
+
+  const pickFiles = (place?: Place) => {
+    // Set every time: not every browser says that the dialog was cancelled.
+    pickedPlaceRef.current = place;
+    fileInputRef.current?.click();
   };
 
   const onInputChange = (e: ChangeEvent<HTMLInputElement>) => {
-    handleFilesSelected(e.target.files);
+    handleFilesSelected(e.target.files, pickedPlaceRef.current);
+    pickedPlaceRef.current = undefined;
     e.target.value = "";
   };
 
@@ -1504,23 +1891,221 @@ export default function PdfEditor() {
   // Drag-and-drop (of files onto the page, not dnd-kit reordering)
   // -------------------------------------------------------------------------
 
-  const onDrop = (e: DragEvent<HTMLElement>) => {
-    e.preventDefault();
-    setIsDragOverDrop(false);
-    handleFilesSelected(e.dataTransfer.files);
+  /** Which cards the pointer is between. Null if it isn't close to a gap. */
+  const dropMarkAt = (e: globalThis.DragEvent): DropMark | null => {
+    const grid = gridRef.current;
+    const target = e.target as Node;
+    // What lies over the pages, such as the bar at the top, is neither.
+    if (!grid || !(grid.contains(target) || target.contains(grid))) return null;
+    if (!isOnGrid(grid.getBoundingClientRect(), e.clientX, e.clientY)) return null;
+    const boxes = [...grid.children].map((card) => card.getBoundingClientRect());
+    const nearest = nearestEdge(boxes, e.clientX, e.clientY);
+    if (!nearest || !pages[nearest.index]) return null;
+    const { index, edge } = nearest;
+    const isBefore = edge === "left" || edge === "top";
+    return { id: pages[index].id, side: isBefore ? "before" : "after", edge };
   };
 
-  const onDragOver = (e: DragEvent<HTMLElement>) => {
+  // On the whole window: a file dropped next to the editor would otherwise
+  // replace the app in this tab, and the user's work with it.
+  const onFileDrag = useEffectEvent((e: globalThis.DragEvent) => {
+    if (!e.dataTransfer?.types.includes("Files")) return;
     e.preventDefault();
-    if (e.dataTransfer.types.includes("Files")) {
-      setIsDragOverDrop(true);
+    const canDrop = !editingPageId && !extractTextDialog && !isSplitDialogOpen;
+    // `relatedTarget` is empty when the pointer leaves the window.
+    const hasLeft = e.type === "dragleave" && !e.relatedTarget;
+    if (e.type === "drop") {
+      setIsDragOverDrop(false);
+      setDropMark(null);
+      if (canDrop) handleFilesSelected(e.dataTransfer.files, dropMarkAt(e) ?? undefined);
+    } else if (hasLeft) {
+      setIsDragOverDrop(false);
+      setDropMark(null);
+    } else if (e.type === "dragover") {
+      e.dataTransfer.dropEffect = canDrop ? "copy" : "none";
+      setIsDragOverDrop(canDrop);
+      const mark = canDrop ? dropMarkAt(e) : null;
+      // This event keeps coming, so render only when there is something new.
+      setDropMark((prev) => (isSameMark(prev, mark) ? prev : mark));
     }
+  });
+  useEffect(() => {
+    const events = ["dragover", "dragleave", "drop"] as const;
+    for (const type of events) window.addEventListener(type, onFileDrag);
+    return () => {
+      for (const type of events) window.removeEventListener(type, onFileDrag);
+    };
+  }, []);
+
+  const downloadedPagesRef = useRef<PageItem[]>([]);
+  /** The page with an open text box, and its edits with what was typed. */
+  const unsavedTextRef = useRef<{ pageId: string; edits: () => PageAnnotation[] }>(undefined);
+  const hasUnsavedWork = useEffectEvent(() => {
+    // Text counts as soon as it is typed, not only once its box is closed.
+    if (unsavedTextRef.current) return true;
+    return !hasSameContent(downloadedPagesRef.current, pagesRef.current);
+  });
+
+  // Ask before the tab is closed or reloaded with work that isn't downloaded.
+  useEffect(() => {
+    if (!hasWork || isNativePlatform()) return;
+    const warn = (e: BeforeUnloadEvent) => {
+      if (hasUnsavedWork()) e.preventDefault();
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [hasWork]);
+
+  // -------------------------------------------------------------------------
+  // Remembering the changes
+  //
+  // Phones close tabs in the background, without an event. So the changes (not
+  // the files, no password, see `change-list.ts`) are written to the
+  // `sessionStorage` of the tab while there is something to lose. They are
+  // deleted when the page is left or reloaded, after a complete download and
+  // when all pages are gone. Not in the native apps.
+  // -------------------------------------------------------------------------
+
+  const isPageClosedRef = useRef(false);
+  const rememberedRef = useRef<{ pages: PageItem[]; settings: string }>(undefined);
+  const rememberChanges = () => {
+    if (isNativePlatform() || isPageClosedRef.current || offerRef.current) return;
+    const open = unsavedTextRef.current;
+    const items = open
+      ? pagesRef.current.map((p) => (p.id === open.pageId ? { ...p, annotations: open.edits() } : p))
+      : pagesRef.current;
+    // Also true without any pages.
+    if (items.length === 0 || hasSameContent(downloadedPagesRef.current, items)) {
+      rememberedRef.current = undefined;
+      forgetChanges();
+      return;
+    }
+    // `pages` also changes with every preview.
+    const settings = JSON.stringify(settingsRef.current);
+    const last = rememberedRef.current;
+    if (last?.settings === settings && hasSameContent(last.pages, items)) return;
+    rememberedRef.current = { pages: items, settings };
+    storeChanges(buildChangeList(items, sourcesRef.current, settingsRef.current));
+  };
+  /** Runs also while previews keep coming in, so it is not put off by them. */
+  const rememberTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const rememberSoon = () => {
+    if (pagesRef.current.length === 0) rememberChanges(); // deletes them
+    if (rememberTimerRef.current !== undefined) return;
+    rememberTimerRef.current = setTimeout(() => {
+      rememberTimerRef.current = undefined;
+      rememberChanges();
+    }, 400);
+  };
+  const countAsDownloaded = (items: PageItem[]) => {
+    downloadedPagesRef.current = items;
+    rememberChanges(); // deletes them, unless something was changed meanwhile
   };
 
-  const onDragLeave = (e: DragEvent<HTMLElement>) => {
-    e.preventDefault();
-    if (e.currentTarget === e.target) setIsDragOverDrop(false);
+  const onChange = useEffectEvent(() => rememberSoon());
+  useEffect(() => {
+    onChange();
+  }, [pages, pageSizeId, metadata, fileName, password, addPageNumbers, removeHidden]);
+  const onHide = useEffectEvent(() => rememberChanges());
+  useEffect(() => {
+    if (isNativePlatform()) return;
+    const onVisibility = () => {
+      if (document.hidden) onHide(); // the last moment that is certain
+    };
+    const onPageHide = (e: PageTransitionEvent) => {
+      if (e.persisted) return; // kept for "forward", and may be dropped there
+      isPageClosedRef.current = true; // `visibilitychange` still comes
+      forgetChanges();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pagehide", onPageHide);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pagehide", onPageHide);
+      clearTimeout(rememberTimerRef.current);
+      rememberTimerRef.current = undefined;
+    };
+  }, []);
+
+  /** Apply the remembered changes to the files that were chosen. */
+  const applyOffer = (load: FileLoad, isComplete = false) => {
+    const list = offerRef.current;
+    if (!list) return;
+    const held = heldFilesRef.current;
+    // All files may have been chosen again, not only the missing one.
+    for (const file of load.held) {
+      if (!held.some((other) => isSameContent(other.origin, file.origin))) held.push(file);
+    }
+    const matches = matchFiles(
+      list,
+      held.map((file) => ({
+        origin: file.origin,
+        sizes: numberedPages(file).map(({ page, n }) => ({ n, w: page.width, h: page.height })),
+      }))
+    );
+    if (list.files.length > 0 && matches.every((i) => i === -1)) {
+      // Another document, or a wrong tap. Not `held`: equal files count too.
+      heldFilesRef.current = [];
+      setOtherFiles((prev) => {
+        const isNew = (file: OriginFile) =>
+          !prev.some((other) => isSameContent(other.origin, file.origin));
+        return [...prev, ...load.held.filter(isNew)];
+      });
+      const names = load.held.map((file) => file.origin.name);
+      announce(`${notTheseFiles(names)} ${list.files.map((file) => file.name).join(", ")}`);
+      return;
+    }
+    setOtherFiles([]);
+    const missing = list.files.filter((_, i) => matches[i] === -1).map((f) => f.name);
+    if (missing.length > 0 && !isComplete) {
+      setMissingFiles(missing);
+      announce(`Still missing: ${missing.join(", ")}`);
+      return;
+    }
+    const width = thumbnailTargetWidthForZoom(zoomId, isMobileViewport);
+    const restored = restoredPages(list, held, matches, width);
+    endOffer();
+    appendPages(load, restored.sources, restored.pages);
+    const { hadPassword, ...options } = list.options;
+    applySettings({ ...options, password: "" });
+    if (hadPassword) addMessage(PASSWORD_NOT_KEPT);
+    const unsure = list.files.filter((file, i) => {
+      const found = held[matches[i]];
+      return found && !isSameContent(file, found.origin);
+    });
+    setBackNote(unsure.map((file) => file.name));
   };
+
+  /** Start a new document. Its changes take the place of the remembered ones. */
+  const openOtherFiles = () => {
+    const load = newLoad(whereabouts());
+    deleteOffer();
+    for (const { sources: added, pages: items } of otherFiles) appendPages(load, added, items);
+    announce(`Added ${pagesText(pagesRef.current.length)}.`);
+  };
+
+  // The back button closes what is open instead of leaving with all pages.
+  const [isLeaveNoteShown, setIsLeaveNoteShown] = useState(false);
+  useEffect(() => {
+    if (isNativePlatform()) {
+      // The Android app calls it for its back button.
+      const app = window as { pdfEditorCloseTop?: () => boolean };
+      app.pdfEditorCloseTop = closeTopLayer;
+      return () => delete app.pdfEditorCloseTop;
+    }
+    return startBackGuard({
+      hasPages: () => pagesRef.current.length > 0,
+      isUnsaved: () => hasUnsavedWork(),
+      // Browsers on iPhones never ask; two questions elsewhere are too many.
+      ask: isIos(navigator) ? () => setIsLeaveNoteShown(true) : undefined,
+    });
+  }, []);
+  useEffect(() => {
+    if (!isLeaveNoteShown) return;
+    const hide = () => setIsLeaveNoteShown(false);
+    window.addEventListener("click", hide, true);
+    return () => window.removeEventListener("click", hide, true);
+  }, [isLeaveNoteShown]);
 
   // -------------------------------------------------------------------------
   // dnd-kit reorder handler
@@ -1529,13 +2114,63 @@ export default function PdfEditor() {
   const handleDragEnd = (event: DragEndEvent) => {
     const { active, over } = event;
     if (!over || active.id === over.id) return;
-    const items = pagesRef.current;
-    const oldIndex = items.findIndex((p) => p.id === active.id);
-    const newIndex = items.findIndex((p) => p.id === over.id);
-    if (oldIndex === -1 || newIndex === -1) return;
-    pushHistory();
-    setPages(arrayMove(items, oldIndex, newIndex));
+    changeOrder((items) =>
+      movedPages(items, String(active.id), String(over.id))
+    );
   };
+
+  /** The order after dropping one page, or the selection, on another page. */
+  const movedPages = (items: PageItem[], activeId: string, overId: string) => {
+    const ids = selectedIds.has(activeId) ? selectedIds : new Set([activeId]);
+    return movePagesOver(items, ids, activeId, overId);
+  };
+
+  const changeOrder = (change: (items: PageItem[]) => PageItem[]) => {
+    const before = pagesRef.current;
+    const next = change(before);
+    if (next.every((p, i) => p === before[i])) return false; // nothing to undo
+    pushHistory();
+    changePages(() => next);
+    return true;
+  };
+
+  const moveSelectedTo = (position: number) => {
+    if (!changeOrder((items) => movePagesTo(items, selectedIds, position))) return;
+    announce(movedMessage(pagesRef.current, selectedIds));
+  };
+
+  const reverseSelected = () => {
+    if (!changeOrder((items) => reversePages(items, selectedIds))) return;
+    announce(`Reversed the order of ${pagesText(selectedIds.size)}.`);
+  };
+
+  /** What screen readers say while a page is moved with the keyboard. */
+  const announcements = (() => {
+    const place = (item: { id: string | number }) =>
+      pages.findIndex((p) => p.id === item.id) + 1;
+    /** Where a page would be if it were dropped now. */
+    const target = (active: { id: string | number }, over: { id: string | number }) =>
+      movedPages(pages, String(active.id), String(over.id)).findIndex(
+        (p) => p.id === active.id
+      ) + 1;
+    return {
+      onDragStart: ({ active }: DragStartEvent) =>
+        `Picked up page ${place(active)}.`,
+      // Also called right after picking the page up.
+      onDragOver: ({ active, over }: DragOverEvent) => {
+        if (!over) return undefined;
+        return over.id === active.id
+          ? `Page ${place(active)} is picked up, at its own position.`
+          : `Page ${place(active)} is now at position ${target(active, over)} of ${pages.length}.`;
+      },
+      onDragEnd: ({ active, over }: DragEndEvent) =>
+        over
+          ? `Page ${place(active)} was dropped at position ${target(active, over)}.`
+          : `Page ${place(active)} was not moved.`,
+      onDragCancel: ({ active }: DragCancelEvent) =>
+        `Moving was cancelled. Page ${place(active)} is back in its place.`,
+    };
+  })();
 
   // -------------------------------------------------------------------------
   // Rotation
@@ -1550,75 +2185,36 @@ export default function PdfEditor() {
   //     frame's orientation is preserved; the content is re-fit inside
   //     after the rotation.
   //
-  // Both re-bake `displayThumbnail` from `baseThumbnail` using the new
-  // content rotation, and apply all updates in a single `setPages` call
-  // so React batches the re-render.
+  // The preview follows by itself (see `usePageThumbnails`).
   // -------------------------------------------------------------------------
-  const applyRotation = useCallback(
-    async (
-      ids: Set<string>,
-      delta: 90 | -90,
-      mode: "page" | "content"
-    ) => {
-      if (ids.size === 0) return;
-      pushHistory();
-      const currentPages = pagesRef.current;
-      const updates = await Promise.all(
-        currentPages.map(async (p) => {
-          if (!ids.has(p.id)) return null;
-          // `(x + d + 360) % 360` keeps the value in [0, 360) for both
-          // positive and negative deltas — a plain `%` in JS can produce a
-          // negative result for negative inputs.
-          const nextRotation = ((((p.rotation + delta) % 360) + 360) %
-            360) as Rotation;
-          const nextOrientation: Orientation =
-            mode === "page"
-              ? p.orientation === "portrait"
-                ? "landscape"
-                : "portrait"
-              : p.orientation;
-          const displayThumbnail = await bakeDisplayThumbnail(
-            p.baseThumbnail,
-            p.annotations,
-            nextRotation
-          );
-          return {
-            id: p.id,
-            rotation: nextRotation,
-            orientation: nextOrientation,
-            displayThumbnail,
-          };
-        })
-      );
+  const applyRotation = (ids: Set<string>, delta: 90 | -90, mode: "page" | "content") => {
+    if (ids.size === 0) return;
+    pushHistory();
+    announce(rotatedMessage(ids.size, delta, mode));
+    changePages((items) =>
+      items.map((p) => {
+        if (!ids.has(p.id)) return p;
+        const flipped =
+          p.orientation === "portrait" ? "landscape" : "portrait";
+        return {
+          ...p,
+          // + 360 because `%` keeps the sign of a negative number.
+          rotation: ((p.rotation + delta + 360) % 360) as Rotation,
+          orientation: mode === "page" ? flipped : p.orientation,
+        };
+      })
+    );
+  };
 
-      const byId = new Map(
-        updates
-          .filter((u): u is NonNullable<typeof u> => u !== null)
-          .map((u) => [u.id, u])
-      );
-      setPages((items) =>
-        items.map((p) => {
-          const upd = byId.get(p.id);
-          if (!upd) return p;
-          return {
-            ...p,
-            rotation: upd.rotation,
-            orientation: upd.orientation,
-            displayThumbnail: upd.displayThumbnail,
-          };
-        })
-      );
-    },
-    [pushHistory]
-  );
-
-  const handleRotatePage = (id: string) => void applyRotation(new Set([id]), -90, "page");
-  const handleRotateContent = (id: string) => void applyRotation(new Set([id]), -90, "content");
+  const handleRotatePage = (id: string) => applyRotation(new Set([id]), -90, "page");
+  const handleRotateContent = (id: string) => applyRotation(new Set([id]), -90, "content");
 
   const handleDelete = (id: string) => {
     if (!pagesRef.current.some((p) => p.id === id)) return;
+    focusPageAfter(new Set([id]));
     pushHistory();
-    setPages((items) => items.filter((p) => p.id !== id));
+    announce("Deleted 1 page.");
+    changePages((items) => items.filter((p) => p.id !== id));
     setSelectedIds((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -1632,23 +2228,15 @@ export default function PdfEditor() {
   // -------------------------------------------------------------------------
 
   const handleSelectPage = (id: string, opts: { shift: boolean }) => {
-    const currentPages = pagesRef.current;
-    const currentAnchor = selectionAnchor;
+    const anchor = opts.shift ? selectionAnchorRef.current : null;
+    const range = anchor ? pageRange(pagesRef.current, anchor, id) : null;
+    if (range) {
+      setSelectedIds(new Set(range));
+      // Of a single page the card itself says that it is selected.
+      if (range.length > 1) announce(`Selected ${pagesText(range.length)}.`);
+      return;
+    }
     setSelectedIds((prev) => {
-      if (opts.shift && currentAnchor) {
-        const a = currentPages.findIndex((p) => p.id === currentAnchor);
-        const b = currentPages.findIndex((p) => p.id === id);
-        if (a === -1 || b === -1) {
-          const next = new Set(prev);
-          if (next.has(id)) next.delete(id);
-          else next.add(id);
-          return next;
-        }
-        const [lo, hi] = a < b ? [a, b] : [b, a];
-        const next = new Set<string>();
-        for (let i = lo; i <= hi; i++) next.add(currentPages[i].id);
-        return next;
-      }
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -1671,39 +2259,46 @@ export default function PdfEditor() {
     setSelectionAnchor(id);
   };
 
-  const clearSelection = useCallback(() => {
+  const clearSelection = () => {
+    if (selectedIdsRef.current.size > 0) announce("Nothing is selected.");
+    // Its bar goes, and the focus must not go with it.
+    if (document.activeElement?.closest("[data-selection-bar]")) {
+      focusPage(pagesRef.current.find((p) => selectedIdsRef.current.has(p.id)));
+    }
     setSelectedIds((prev) => (prev.size === 0 ? prev : new Set()));
     setSelectionAnchor(null);
-  }, []);
+  };
 
-  const selectAll = useCallback(() => {
+  const selectAll = () => {
     const ids = pagesRef.current.map((p) => p.id);
     setSelectedIds(new Set(ids));
     setSelectionAnchor(ids[0] ?? null);
-  }, []);
+    // The keys for pages only work with the focus on one.
+    if (document.activeElement === document.body) focusPage(pagesRef.current[0]);
+    announce(`Selected ${pagesText(ids.length)}.`);
+  };
 
-  const deleteSelected = useCallback(() => {
+  const deleteSelected = () => {
     const sel = selectedIdsRef.current;
     if (sel.size === 0) return;
+    focusPageAfter(sel);
     pushHistory();
-    setPages((items) => items.filter((p) => !sel.has(p.id)));
+    announce(`Deleted ${pagesText(sel.size)}.`);
+    changePages((items) => items.filter((p) => !sel.has(p.id)));
     setSelectedIds(new Set());
     setSelectionAnchor(null);
-  }, [pushHistory]);
+  };
 
-  const rotateSelectedPage = useCallback(
-    (delta: 90 | -90) => {
-      const sel = new Set(selectedIdsRef.current);
-      if (sel.size === 0) return;
-      void applyRotation(sel, delta, "page");
-    },
-    [applyRotation]
-  );
+  const rotateSelectedPage = (delta: 90 | -90) => {
+    const sel = new Set(selectedIdsRef.current);
+    if (sel.size === 0) return;
+    applyRotation(sel, delta, "page");
+  };
 
   const rotateSelectedContent = () => {
     const sel = new Set(selectedIdsRef.current);
     if (sel.size === 0) return;
-    void applyRotation(sel, -90, "content");
+    applyRotation(sel, -90, "content");
   };
 
   /**
@@ -1711,75 +2306,113 @@ export default function PdfEditor() {
    * page. The slider in the Edit menu drives this in mm; the caller is
    * responsible for the mm→pt conversion so this function can stay
    * unit-agnostic. Pushes a single history entry per completed edit
-   * (the caller debounces for slider drags — see `EditPagesMenu`).
+   * (the caller debounces for slider drags, see `EditPagesMenu`). Returns
+   * whether anything changed.
    */
+  const marginEntryRef = useRef<HistorySnapshot>(undefined);
   const setMarginForSelected = (marginPt: number, opts: { record: boolean } = { record: true }) => {
     const sel = selectedIdsRef.current;
-    if (sel.size === 0) return;
-    if (opts.record) pushHistory();
-    setPages((items) =>
+    // Typing the value it has already must not end what can be redone.
+    const isNew = pagesRef.current.some((p) => sel.has(p.id) && p.margin !== marginPt);
+    if (!isNew) return false;
+    // A file that arrives meanwhile gets a step of its own in between.
+    const isOwnStep = pastRef.current.at(-1) === marginEntryRef.current;
+    if (opts.record || !isOwnStep) {
+      pushHistory();
+      marginEntryRef.current = pastRef.current.at(-1);
+    }
+    changePages((items) =>
       items.map((p) =>
         sel.has(p.id) ? { ...p, margin: marginPt } : p
       )
     );
+    return true;
   };
 
   // -------------------------------------------------------------------------
-  // Duplicate + insert-blank
+  // Duplicate + insert next to the selection
   // -------------------------------------------------------------------------
+
+  const copyPage = (page: PageItem): PageItem => {
+    const copy = { ...page, id: genId("page") };
+    addToOriginal([copy], [{ id: page.id, side: "after" }]);
+    return copy;
+  };
 
   const duplicatePage = (id: string) => {
     const items = pagesRef.current;
     const idx = items.findIndex((p) => p.id === id);
     if (idx === -1) return;
     pushHistory();
-    const copy: PageItem = { ...items[idx], id: genId("page") };
+    announce("Duplicated 1 page.");
     const next = [...items];
-    next.splice(idx + 1, 0, copy);
-    setPages(next);
+    next.splice(idx + 1, 0, copyPage(items[idx]));
+    changePages(() => next);
   };
 
-  const duplicateSelected = useCallback(() => {
+  const duplicateSelected = () => {
     const sel = selectedIdsRef.current;
     if (sel.size === 0) return;
     pushHistory();
-    setPages((items) => {
+    announce(`Duplicated ${pagesText(sel.size)}.`);
+    changePages((items) => {
       const next: PageItem[] = [];
       for (const p of items) {
         next.push(p);
-        if (sel.has(p.id)) {
-          next.push({ ...p, id: genId("page") });
-        }
+        if (sel.has(p.id)) next.push(copyPage(p));
       }
       return next;
     });
-  }, [pushHistory]);
+  };
+
+  /** Next to the selected pages; undefined if there are none. */
+  const placeBySelection = (side: Place["side"]): Place | undefined => {
+    const selected = pagesRef.current.filter((p) => selectedIdsRef.current.has(p.id));
+    const page = side === "before" ? selected[0] : selected.at(-1);
+    return page && { id: page.id, side };
+  };
 
   /**
-   * Insert a blank page sized to the currently selected output paper size.
-   * When exactly one page is selected we insert immediately after it (so
-   * "select spot → insert blank" works); otherwise we append at the end.
+   * Add a blank page as large as the page in front of it (or behind it, at the
+   * start). Without a `place` it goes to the end.
    */
-  const insertBlankPage = () => {
-    pushHistory();
+  const addBlankPage = (place?: Place): PageItem => {
+    const items = pagesRef.current;
+    const places = place ? placesAround(items, place) : [];
+    const at = placeIndex(items, places);
+    const neighbour = items[at - 1] ?? items[at];
     const { source, page } = makeBlankPage(
-      pageSizeIdRef.current,
+      neighbour ? exportSize(pageSizeId, neighbour) : PAGE_SIZES.A4,
       thumbnailTargetWidthForZoom(zoomId, isMobileViewport)
     );
-    setSources((prev) => [...prev, source]);
-    setPages((items) => {
-      const sel = selectedIdsRef.current;
-      if (sel.size === 1) {
-        const onlyId = [...sel][0];
-        const idx = items.findIndex((p) => p.id === onlyId);
-        if (idx !== -1) {
-          const next = [...items];
-          next.splice(idx + 1, 0, page);
-          return next;
-        }
-      }
-      return [...items, page];
-    });
+    pushHistory(); // only now, or a failure leaves a step that does nothing
+    changeSources((prev) => [...prev, source]);
+    changePages((prev) => insertPages(prev, [page], places));
+    addToOriginal([page], places);
+    return page;
+  };
+
+  /**
+   * From the Options menu, which is far from the pages. The view stays there,
+   * so that several can be added.
+   */
+  const addBlankFromOptions = () => {
+    const isOne = selectedIdsRef.current.size === 1;
+    addBlankPage(isOne ? placeBySelection("after") : undefined);
+    announce("Added a blank page.");
+  };
+
+  const insertBlankPage = (side: Place["side"]) => {
+    const place = placeBySelection(side);
+    if (!place) return;
+    const { id } = flushSync(() => addBlankPage(place));
+    showInserted(id, whereabouts());
+    announceInserted(new Set([id]));
+  };
+
+  const insertFiles = (side: Place["side"]) => {
+    const place = placeBySelection(side);
+    if (place) pickFiles(place);
   };
 
   // -------------------------------------------------------------------------
@@ -1791,115 +2424,37 @@ export default function PdfEditor() {
   // single toolbar-Undo step (see `PageAnnotationEditor`'s docstring).
   // -------------------------------------------------------------------------
 
-  /** Drops stale async thumbnail bakes when a page's edits change quickly. */
-  const annotationBakeGenRef = useRef(new Map<string, number>());
-
-  /**
-   * Per-page fine-grained edit history, keyed by page id. Lives here (not
-   * in the editor component) so closing and reopening the editor keeps the
-   * full undo/redo stacks for every page. Cleared by Reset / Clear.
-   */
-  const annotationHistoryRef = useRef(
-    new Map<string, PageAnnotationHistory>()
-  );
-
-  const getAnnotationHistory = (pageId: string): PageAnnotationHistory => {
-    let h = annotationHistoryRef.current.get(pageId);
-    if (!h) {
-      h = { past: [], future: [] };
-      annotationHistoryRef.current.set(pageId, h);
-    }
-    return h;
-  };
+  /** The undo step that edits of the open page belong to. */
+  const editingEntryRef = useRef<HistorySnapshot | null>(null);
 
   const updatePageAnnotations = (
     pageId: string,
     annotations: PageAnnotation[],
     opts: { record: boolean }
   ) => {
-    const page = pagesRef.current.find((p) => p.id === pageId);
-    if (!page) return;
-    if (opts.record) pushHistory();
-    setPages((items) =>
+    if (!pagesRef.current.some((p) => p.id === pageId)) return;
+    // One undo step per visit of the page editor. If files arrive meanwhile,
+    // undoing those must not take later edits along.
+    const last = pastRef.current[pastRef.current.length - 1];
+    if (opts.record && (!last || last !== editingEntryRef.current)) {
+      pushHistory();
+      editingEntryRef.current = pastRef.current[pastRef.current.length - 1];
+    }
+    changePages((items) =>
       items.map((p) => (p.id === pageId ? { ...p, annotations } : p))
     );
-    // Re-bake the grid thumbnail asynchronously so the preview reflects
-    // the edits the moment the user returns to the grid.
-    const gen = (annotationBakeGenRef.current.get(pageId) ?? 0) + 1;
-    annotationBakeGenRef.current.set(pageId, gen);
-    void (async () => {
-      try {
-        const displayThumbnail = await bakeDisplayThumbnail(
-          page.baseThumbnail,
-          annotations,
-          page.rotation
-        );
-        if (annotationBakeGenRef.current.get(pageId) !== gen) return;
-        setPages((items) =>
-          items.map((p) =>
-            p.id === pageId ? { ...p, displayThumbnail } : p
-          )
-        );
-      } catch (e) {
-        console.error("Failed to re-bake edited thumbnail", e);
-      }
-    })();
   };
 
-  /**
-   * Render a high-resolution upright bitmap of a page for the fullscreen
-   * editor (grid thumbnails are too small to edit against). Same rendering
-   * paths as the thumbnail pipeline, at `editorRenderWidth()`.
-   */
-  const renderEditorImage = async (pageId: string): Promise<EditorPageImage> => {
+  const findPage = (pageId: string) => {
     const page = pagesRef.current.find((p) => p.id === pageId);
-    if (!page) throw new Error("Page no longer exists");
-    const src = sourcesRef.current.find((s) => s.id === page.sourceId);
-    if (!src) throw new Error("Missing source for this page");
+    const src = sourcesRef.current.find((source) => source.id === page?.sourceId);
+    return page && src ? { page, src } : null;
+  };
 
-    let dataUrl: string;
-    let uprightWidth: number;
-    let uprightHeight: number;
-
-    if (src.kind === "pdf") {
-      const doc = await openPdf(copyBytesForPdfjs(src.bytes));
-      try {
-        const pdfPage = await doc.getPage(page.sourcePageIndex + 1);
-        const baseViewport = pdfPage.getViewport({ scale: 1, rotation: 0 });
-        const scale = editorRenderWidth() / baseViewport.width;
-        const viewport = pdfPage.getViewport({ scale, rotation: 0 });
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.floor(viewport.width));
-        canvas.height = Math.max(1, Math.floor(viewport.height));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("Could not create 2D canvas context");
-        await pdfPage.render({ canvas, canvasContext: ctx, viewport })
-          .promise;
-        dataUrl = canvas.toDataURL("image/png");
-        uprightWidth = canvas.width;
-        uprightHeight = canvas.height;
-        pdfPage.cleanup();
-      } finally {
-        doc.loadingTask.destroy();
-      }
-    } else if (src.kind === "image") {
-      dataUrl = await bytesToDataUrl(src.embedBytes, src.embedMime);
-      uprightWidth = src.width;
-      uprightHeight = src.height;
-    } else {
-      dataUrl = makeBlankThumbnail(
-        src.width,
-        src.height,
-        editorRenderWidth()
-      );
-      uprightWidth = src.width;
-      uprightHeight = src.height;
-    }
-
-    // The editor shows the page at its current display rotation; the
-    // upright dims still describe the annotation coordinate space.
-    const displayUrl = await renderRotatedThumbnail(dataUrl, page.rotation);
-    return { displayUrl, uprightWidth, uprightHeight };
+  const loadEditorImage = async (pageId: string): Promise<EditorPageImage> => {
+    const found = findPage(pageId);
+    if (!found) throw new Error("Page no longer exists");
+    return renderEditorImage(found.src, found.page);
   };
 
   /**
@@ -1909,17 +2464,20 @@ export default function PdfEditor() {
    */
   const editorPdfDocRef = useRef<{
     pageId: string;
-    doc: Awaited<ReturnType<typeof openPdf>>;
+    doc: ReturnType<typeof openPdf>;
   } | null>(null);
+  const closeEditorDoc = useCallback(() => {
+    const entry = editorPdfDocRef.current;
+    editorPdfDocRef.current = null;
+    // It may still be opening.
+    entry?.doc.then((doc) => doc.loadingTask.destroy()).catch(() => {});
+  }, []);
 
   useEffect(() => {
     // Runs on close AND when switching pages; the next render request
     // reopens for the new page lazily.
-    return () => {
-      editorPdfDocRef.current?.doc.loadingTask.destroy();
-      editorPdfDocRef.current = null;
-    };
-  }, [editingPageId]);
+    return closeEditorDoc;
+  }, [editingPageId, closeEditorDoc]);
 
   /**
    * Render a crop of a PDF page at high resolution for the editor's
@@ -1934,48 +2492,27 @@ export default function PdfEditor() {
     crop: NormRect,
     pixelWidth: number
   ): Promise<string | null> => {
-    const page = pagesRef.current.find((p) => p.id === pageId);
-    if (!page) return null;
-    const src = sourcesRef.current.find((s) => s.id === page.sourceId);
-    if (!src || src.kind !== "pdf") return null;
+    const found = findPage(pageId);
+    if (found?.src.kind !== "pdf") return null;
+    const { page, src } = found;
 
     let entry = editorPdfDocRef.current;
     if (!entry || entry.pageId !== pageId) {
-      entry?.doc.loadingTask.destroy();
-      editorPdfDocRef.current = null;
-      const doc = await openPdf(copyBytesForPdfjs(src.bytes));
-      entry = { pageId, doc };
+      closeEditorDoc();
+      entry = { pageId, doc: openPdf(copyBytesForPdfjs(src.bytes)) };
       editorPdfDocRef.current = entry;
     }
-    const { doc } = entry;
-
-    const pdfPage = await doc.getPage(page.sourcePageIndex + 1);
-    // `rotation` is absolute in pdf.js (it replaces /Rotate), which
-    // matches the editor's display space: MediaBox-upright content
-    // rotated by the user rotation only — same as the base bitmap.
-    const base = pdfPage.getViewport({ scale: 1, rotation: page.rotation });
-    const fullWidth = Math.min(12000, pixelWidth / Math.max(0.01, crop.w));
-    const viewport = pdfPage.getViewport({
-      scale: fullWidth / base.width,
-      rotation: page.rotation,
-    });
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(viewport.width * crop.w));
-    canvas.height = Math.max(1, Math.round(viewport.height * crop.h));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("Could not create 2D canvas context");
-    // pdf.js always paints the full page; shifting the transform makes
-    // the canvas act as a window onto the crop.
-    ctx.translate(
-      -Math.round(viewport.width * crop.x),
-      -Math.round(viewport.height * crop.y)
-    );
-    await pdfPage.render({ canvas, canvasContext: ctx, viewport }).promise;
-    pdfPage.cleanup();
-    return canvas.toDataURL("image/png");
+    return renderRegion(await entry.doc, page, crop, pixelWidth);
   };
 
   const handleEditPage = (id: string) => {
+    let history = annotationHistoryRef.current.get(id);
+    if (!history) {
+      history = { past: [], future: [] };
+      annotationHistoryRef.current.set(id, history);
+    }
+    editingEntryRef.current = null;
+    setEditingHistory(history);
     setEditingPageId(id);
   };
 
@@ -1984,53 +2521,47 @@ export default function PdfEditor() {
   // -------------------------------------------------------------------------
 
   /**
-   * Restore the original page order (sources in the order they were added,
-   * pages within each source in their original order), clear rotations and
-   * reset each page's orientation back to its content-derived default.
+   * Restore the original page order (every file where it was added, with its
+   * pages in their own order), clear rotations and reset each page's
+   * orientation back to its content-derived default.
    */
   const resetChanges = () => {
     pushHistory();
+    announce("Undid all changes.");
     // Reset means "back to pristine" — per-page edit history dies with
     // the edits themselves.
     annotationHistoryRef.current.clear();
-    const sourceOrder = new Map(
-      sourcesRef.current.map((s, i) => [s.id, i] as const)
-    );
-    setPages((items) => {
-      const sorted = [...items].sort((a, b) => {
-        const sa = sourceOrder.get(a.sourceId) ?? 0;
-        const sb = sourceOrder.get(b.sourceId) ?? 0;
-        if (sa !== sb) return sa - sb;
-        return a.sourcePageIndex - b.sourcePageIndex;
-      });
-      return sorted.map((p) => ({
+    changePages((items) =>
+      originalOrder(items, originalRef.current).map((p) => ({
         ...p,
         rotation: DEFAULT_ROTATION,
         orientation: defaultOrientation(p.width, p.height),
-        displayThumbnail: p.baseThumbnail,
         margin: DEFAULT_MARGIN,
         annotations: [],
-      }));
-    });
+      }))
+    );
   };
 
   /** Wipe everything back to the empty drop-zone state. */
   const clearAll = () => {
     if (sourcesRef.current.length > 0 || pagesRef.current.length > 0) {
-      pushHistory();
+      const isIncomplete = activeLoadsRef.current.size > 0;
+      pushHistory({ settings: settingsRef.current, isIncomplete });
     }
-    setSources([]);
-    setPages([]);
+    stopLoading();
+    heldFilesRef.current = [];
+    setMissingFiles([]);
+    setOtherFiles([]);
+    setBackNote(null);
+    knownPasswordsRef.current.clear();
+    setUnsureFile(null);
+    changeSources(() => []);
+    changePages(() => []);
     setError(null);
-    setIsLoading(false);
-    setLoadingMessage("");
     setSelectedIds(new Set());
     setSelectionAnchor(null);
-    setMetadata(EMPTY_METADATA);
+    applySettings(DEFAULT_SETTINGS);
     setIsMetadataOpen(false);
-    setFileName("");
-    setPassword("");
-    setAddPageNumbers(false);
     extractTextGenRef.current += 1;
     setExtractTextDialog(null);
     setEditingPageId(null);
@@ -2040,439 +2571,221 @@ export default function PdfEditor() {
   // -------------------------------------------------------------------------
   // Export (download)
   //
-  // Builds a new pdf-lib document by walking `pages` in order. Each output
-  // page's MediaBox uses the currently selected paper size oriented to the
-  // page item's own `orientation`, so landscape pages export as landscape.
+  // The document itself is built in `src/lib/build-pdf.ts`.
   //
   // `exportPages` limits the output to a subset (in display order) — used
   // by the selection banner's "Download selected" to split a document
   // without deleting anything. Omitted = the whole document.
   // -------------------------------------------------------------------------
-  const handleDownload = async (exportPages?: PageItem[]) => {
-    const pagesToExport = exportPages ?? pages;
-    if (pagesToExport.length === 0) return;
-    const problem = passwordProblem(password);
-    if (problem) {
-      setError(problem);
-      setPasswordRequests((n) => n + 1);
+  const exportOptions = {
+    pageSizeId,
+    metadata,
+    password,
+    addPageNumbers,
+    removeHidden,
+  };
+
+  /** Files whose password the download would not have either. */
+  const unlockedNames =
+    password || isUnlockedNoticeRead
+      ? []
+      : sources
+          .filter((s) => s.kind === "pdf" && s.wasProtected && pages.some((p) => p.sourceId === s.id))
+          .map((s) => s.name);
+
+  // -------------------------------------------------------------------------
+  // Files whose owner forbids something
+  // -------------------------------------------------------------------------
+
+  const restrictedSource = sources.find(
+    (s) => s.kind === "pdf" && s.restricted && pages.some((p) => p.sourceId === s.id)
+  );
+  const [ownerPrompt, setOwnerPrompt] = useState<{
+    source: PdfSource;
+    incorrect: boolean;
+    isBusy: boolean;
+  } | null>(null);
+
+  const unlockAsOwner = async (password: string) => {
+    const source = ownerPrompt?.source;
+    if (!source?.restricted || ownerPrompt?.isBusy) return;
+    setOwnerPrompt({ source, incorrect: false, isBusy: true });
+    const { bytes, error } = await unlockForOwner(source.restricted, password).then(
+      (unlocked) => ({ bytes: unlocked, error: undefined }),
+      (err: unknown) => ({ bytes: undefined, error: err })
+    );
+    if (!bytes) {
+      const isWrong = error instanceof PdfPasswordRequiredError;
+      // Null if it was cancelled meanwhile.
+      setOwnerPrompt((prev) => (isWrong && prev ? { source, incorrect: true, isBusy: false } : null));
+      if (!isWrong) addMessage(`${source.name}: ${userMessage(error, "the file could not be unlocked.")}`);
       return;
     }
-    setIsExporting(true);
-    setError(null);
-    try {
-      // Use the encryption-capable pdf-lib fork (@cantoo/pdf-lib) as a
-      // drop-in replacement. It supports both *loading* encrypted PDFs
-      // (needed to merge password-protected inputs) and *producing*
-      // encrypted output, so the whole export path is a single code path.
-      const pdfLib = await import("@cantoo/pdf-lib");
-      const {
-        EncryptedPDFError,
-        PDFDocument,
-        degrees,
-        rgb,
-        StandardFonts,
-        LineCapStyle,
-        LineJoinStyle,
-        setLineJoin,
-      } = pdfLib;
-      const output = await PDFDocument.create();
-
-      // Embedded lazily, once per export, only when a page has text edits.
-      let helveticaFont: Awaited<
-        ReturnType<typeof output.embedFont>
-      > | null = null;
-      const getHelvetica = async () =>
-        (helveticaFont ??= await output.embedFont(StandardFonts.Helvetica));
-
-      /** Per source file: its exported pages by page index. */
-      const embeddedPdfPages = new Map<
-        string,
-        Map<number, EmbeddedSourcePage>
-      >();
-      const embeddedImageCache = new Map<
-        string,
-        Awaited<ReturnType<typeof output.embedPng>>
-      >();
-
-      // Files with form text or markings that can't be drawn into the export.
-      const incompleteFiles = new Set<string>();
-
-      const loadSourcePdf = async (src: PdfSource) => {
-        let doc;
-        try {
-          doc = await PDFDocument.load(src.bytes);
-        } catch (err) {
-          // The file opens without a password but its owner restricted
-          // editing. We don't lift that restriction for the user.
-          if (err instanceof EncryptedPDFError) {
-            throw new Error(
-              `${src.name} is protected against editing, so it can't be part of the download. Remove its pages, or add a copy without that protection.`
-            );
-          }
-          throw err;
-        }
-        await updateFormAppearances(pdfLib, doc);
-        markLayers(pdfLib, doc);
-        return doc;
-      };
-
-      const getEmbeddedPdfPage = async (
-        source: PdfSource,
-        pageIndex: number
-      ) => {
-        let embedded = embeddedPdfPages.get(source.id);
-        if (!embedded) {
-          const { pages: embeddedPages, complete } = await embedSourcePages(
-            pdfLib,
-            output,
-            await loadSourcePdf(source),
-            pagesToExport
-              .filter((p) => p.sourceId === source.id)
-              .map((p) => p.sourcePageIndex)
-          );
-          if (!complete) incompleteFiles.add(source.name);
-          embedded = embeddedPages;
-          embeddedPdfPages.set(source.id, embedded);
-        }
-        return embedded.get(pageIndex)!;
-      };
-
-      for (const pageItem of pagesToExport) {
-        const src = sources.find((s) => s.id === pageItem.sourceId);
-        if (!src) continue;
-
-        const { width: pageW, height: pageH } = orientedSize(
-          pageSizeId,
-          pageItem.orientation
-        );
-        const page = output.addPage([pageW, pageH]);
-
-        // A uniform margin shrinks the usable draw area by `margin` on
-        // all four sides. `computeFitDraw` positions the content inside
-        // that inner box relative to its origin, so we add the margin
-        // offsets back in to place it correctly within the full page.
-        // Clamp so the inner box never collapses to <=0 if e.g. the
-        // user previously set a large margin on a bigger paper size and
-        // then switched to a smaller one.
-        const margin = Math.max(
-          0,
-          Math.min(pageItem.margin, pageW / 2 - 1, pageH / 2 - 1)
-        );
-        const innerW = pageW - 2 * margin;
-        const innerH = pageH - 2 * margin;
-
-        /**
-         * Geometry the annotation overlay must share with the content so
-         * edits land exactly where the editor showed them: the content's
-         * upright dimensions and the total CW rotation used to draw it.
-         */
-        let overlayGeom: {
-          contentW: number;
-          contentH: number;
-          totalCw: 0 | 90 | 180 | 270;
-        } | null = null;
-
-        if (src.kind === "pdf") {
-          // Embedding ignores the source page's /Rotate, so we have to
-          // re-apply it ourselves on top of the user rotation. Both are
-          // stored CW.
-          const { embedded, rotation } = await getEmbeddedPdfPage(
-            src,
-            pageItem.sourcePageIndex
-          );
-          const totalCw = (((rotation + pageItem.rotation) % 360) + 360) %
-            360 as 0 | 90 | 180 | 270;
-          const fit = computeFitDraw(
-            embedded.width,
-            embedded.height,
-            innerW,
-            innerH,
-            totalCw
-          );
-          page.drawPage(embedded, {
-            x: fit.x + margin,
-            y: fit.y + margin,
-            width: fit.width,
-            height: fit.height,
-            rotate: degrees(fit.rotateCcwDeg),
-          });
-          overlayGeom = {
-            contentW: embedded.width,
-            contentH: embedded.height,
-            totalCw,
-          };
-        } else if (src.kind === "image") {
-          let embedded = embeddedImageCache.get(src.id);
-          if (!embedded) {
-            try {
-              embedded =
-                src.embedMime === "image/jpeg"
-                  ? await output.embedJpg(src.embedBytes)
-                  : await output.embedPng(src.embedBytes);
-            } catch {
-              // Browsers accept more than pdf-lib does: animated PNGs, or
-              // pictures cut off at the end. Embed what the preview shows.
-              const { embedBytes, embedMime, name } = src;
-              const img = await decodeImage(embedBytes, embedMime, name);
-              embedded = await output.embedPng(await reencodeAsPng(img));
-            }
-            embeddedImageCache.set(src.id, embedded);
-          }
-          const totalCw = (((pageItem.rotation % 360) + 360) % 360) as
-            | 0
-            | 90
-            | 180
-            | 270;
-          const fit = computeFitDraw(
-            src.width,
-            src.height,
-            innerW,
-            innerH,
-            totalCw
-          );
-          page.drawImage(embedded, {
-            x: fit.x + margin,
-            y: fit.y + margin,
-            width: fit.width,
-            height: fit.height,
-            rotate: degrees(fit.rotateCcwDeg),
-          });
-          overlayGeom = {
-            contentW: src.width,
-            contentH: src.height,
-            totalCw,
-          };
-        } else {
-          // Blank source: nothing to draw — but edits still need the
-          // content box the thumbnail previewed (the blank's own dims).
-          overlayGeom = {
-            contentW: src.width,
-            contentH: src.height,
-            totalCw: (((pageItem.rotation % 360) + 360) % 360) as
-              | 0
-              | 90
-              | 180
-              | 270,
-          };
-        }
-
-        // Content edits. Whiteouts export as native vector rectangles —
-        // inside the transparent PNG their edges pick up a gray fringe
-        // when viewers bilinear-filter white pixels against transparent
-        // (black) neighbours. Ink and text stay in the PNG overlay,
-        // drawn with the exact same fit transform as the content, so
-        // export matches editor + thumbnails. Draw order (whiteout under
-        // ink/text) mirrors `drawAnnotationsUpright`.
-        if (pageItem.annotations.length > 0 && overlayGeom) {
-          const { contentW, contentH, totalCw } = overlayGeom;
-          const fit = computeFitDraw(
-            contentW,
-            contentH,
-            innerW,
-            innerH,
-            totalCw
-          );
-          // Axis-aligned bounding box of the drawn content on the page —
-          // `computeFitDraw` centres the (possibly rotated) content in
-          // the inner box, so the bbox is the rotated size, centred.
-          const rotated90 = totalCw % 180 !== 0;
-          const bboxW = rotated90 ? fit.height : fit.width;
-          const bboxH = rotated90 ? fit.width : fit.height;
-          const bboxX = margin + (innerW - bboxW) / 2;
-          const bboxY = margin + (innerH - bboxH) / 2;
-
-          for (const a of pageItem.annotations) {
-            if (a.kind !== "whiteout") continue;
-            // 90°-multiple rotations keep rects axis-aligned; flip y for
-            // PDF's bottom-left origin.
-            const r = uprightRectToDisplay(a, totalCw);
-            const fill = hexToRgb01(a.color ?? "#ffffff");
-            page.drawRectangle({
-              x: bboxX + r.x * bboxW,
-              y: bboxY + (1 - r.y - r.h) * bboxH,
-              width: r.w * bboxW,
-              height: r.h * bboxH,
-              color: rgb(fill.r, fill.g, fill.b),
-            });
-          }
-
-          // Content units → page points via the fit scale.
-          const contentScale = fit.width / contentW;
-
-          // Ink exports as native vector paths — infinitely zoomable and
-          // far smaller than a bitmap. Round joins keep dense freehand
-          // polylines smooth at fat widths.
-          page.pushOperators(setLineJoin(LineJoinStyle.Round));
-          for (const a of pageItem.annotations) {
-            if (a.kind !== "ink") continue;
-            const strokeWidth =
-              Math.max(0.1, a.width * Math.min(contentW, contentH)) *
-              contentScale;
-            const color = hexToRgb01(a.color);
-            const pts = a.points.map((p) =>
-              uprightPointToDisplay(p, totalCw)
-            );
-            if (pts.length === 1) {
-              // A tap renders as a dot (matches the canvas/editor).
-              page.drawCircle({
-                x: bboxX + pts[0].x * bboxW,
-                y: bboxY + (1 - pts[0].y) * bboxH,
-                size: strokeWidth / 2,
-                color: rgb(color.r, color.g, color.b),
-              });
-              continue;
-            }
-            // drawSvgPath uses SVG's y-down coordinates anchored at
-            // (x, y), so anchor at the bbox's TOP edge and emit path
-            // coordinates in display-space bbox pixels. `inkSvgPath`
-            // smooths the samples the same way editor and thumbnails do.
-            const path = inkSvgPath(pts, bboxW, bboxH);
-            page.drawSvgPath(path, {
-              x: bboxX,
-              y: bboxY + bboxH,
-              borderColor: rgb(color.r, color.g, color.b),
-              borderWidth: strokeWidth,
-              borderLineCap: LineCapStyle.Round,
-            });
-          }
-
-          // Text exports as native PDF text (crisp, selectable, tiny)
-          // in Helvetica. WinAnsi encoding covers Latin-1 only, so
-          // annotations with other characters fall back to the raster
-          // overlay. Encoding is checked up front (nothing drawn yet) to
-          // keep the draw order right: raster overlay below, text on top.
-          const nativeTexts: TextAnnotation[] = [];
-          const overlayAnnotations: PageAnnotation[] = [];
-          for (const t of pageItem.annotations) {
-            if (t.kind !== "text") continue;
-            const text = t.text.normalize();
-            if (fontSupports(await getHelvetica(), text)) {
-              nativeTexts.push({ ...t, text });
-            } else {
-              overlayAnnotations.push(t);
-            }
-          }
-
-          if (overlayAnnotations.length > 0) {
-            const overlayBytes = await renderAnnotationOverlayPng(
-              overlayAnnotations,
-              contentW,
-              contentH
-            );
-            const overlayImage = await output.embedPng(overlayBytes);
-            page.drawImage(overlayImage, {
-              x: fit.x + margin,
-              y: fit.y + margin,
-              width: fit.width,
-              height: fit.height,
-              rotate: degrees(fit.rotateCcwDeg),
-            });
-          }
-
-          for (const t of nativeTexts) {
-            const font = await getHelvetica();
-            // Size is a fraction of the content's min dimension (see
-            // annotations.ts).
-            const fontSize =
-              t.size * Math.min(contentW, contentH) * contentScale;
-            const displayAngle = (t.angle + totalCw) % 360;
-            const theta = (displayAngle * Math.PI) / 180;
-            const rotate = degrees((360 - displayAngle) % 360);
-            const d = uprightPointToDisplay({ x: t.x, y: t.y }, totalCw);
-            const anchorX = bboxX + d.x * bboxW;
-            const anchorYTop = bboxY + (1 - d.y) * bboxH;
-            const color = hexToRgb01(t.color);
-            t.text.split("\n").forEach((line, i) => {
-              // Offset from the block's top-left to line i's baseline
-              // start, along the (rotated) reading direction. Screen
-              // coords: (0, down) rotated CW by displayAngle; PDF's
-              // y-axis points up, hence `anchorYTop - dy`.
-              const down =
-                (TEXT_BASELINE_RATIO + i * TEXT_LINE_HEIGHT) * fontSize;
-              const dx = -down * Math.sin(theta);
-              const dy = down * Math.cos(theta);
-              page.drawText(line, {
-                x: anchorX + dx,
-                y: anchorYTop - dy,
-                size: fontSize,
-                font,
-                color: rgb(color.r, color.g, color.b),
-                rotate,
-              });
-            });
-          }
-        }
-      }
-
-      // Page numbers, stamped last so they sit above whiteouts/overlays.
-      // Numbering follows the exported document (a selection-only export
-      // is its own 1..n document).
-      if (addPageNumbers) {
-        const font = await getHelvetica();
-        const size = 10;
-        output.getPages().forEach((outPage, i) => {
-          const label = String(i + 1);
-          const w = font.widthOfTextAtSize(label, size);
-          outPage.drawText(label, {
-            x: (outPage.getWidth() - w) / 2,
-            y: 18,
-            size,
-            font,
-            color: rgb(0.3, 0.3, 0.3),
-          });
-        });
-      }
-
-      if (metadata.title.trim()) output.setTitle(metadata.title.trim());
-      if (metadata.author.trim()) output.setAuthor(metadata.author.trim());
-      if (metadata.subject.trim()) output.setSubject(metadata.subject.trim());
-      output.setProducer("PDF Page Editor (client-side)");
-      output.setCreator("PDF Page Editor");
-
-      await restoreLayers(pdfLib, output);
-
-      const outBytes = password
-        ? await savePdfWithPassword(pdfLib, output, password)
-        : await output.save();
-      const blob = new Blob([outBytes as BlobPart], {
-        type: "application/pdf",
-      });
-
-      const customName = fileName.trim().replace(/\.pdf$/i, "");
-      const pdfSources = sources.filter(
-        (s): s is PdfSource => s.kind === "pdf"
+    const unlock = (all: Source[]) =>
+      all.map((s) =>
+        s.id === source.id ? { ...source, bytes, restricted: undefined, wasProtected: true } : s
       );
-      const isSubset = pagesToExport.length !== pages.length;
-      let downloadName: string;
-      if (customName) {
-        downloadName = isSubset
-          ? `${customName}-pages.pdf`
-          : `${customName}.pdf`;
-      } else if (isSubset) {
-        downloadName = "selected-pages.pdf";
-      } else if (sources.length === 1 && pdfSources.length === 1) {
-        const base = pdfSources[0].name.replace(/\.pdf$/i, "");
-        downloadName = `${base || "document"}-edited.pdf`;
-      } else {
-        downloadName = "merged.pdf";
-      }
+    changeSources(unlock);
+    // No step of its own: going back must not lock the file again.
+    for (const snap of [...pastRef.current, ...futureRef.current]) {
+      snap.sources = unlock(snap.sources);
+    }
+    flushSync(() => setOwnerPrompt(null));
+    announce(`${source.name} is unlocked.`);
+    // The note with the button is gone.
+    if (document.activeElement === document.body) focusPage(pagesRef.current[0]);
+  };
 
+  /** A file that the browser of another app has perhaps not saved. */
+  const [unsureFile, setUnsureFile] = useState<{ file: File; pages: PageItem[] | null } | null>(null);
+
+  /** Save a file, false if the user backed out. `allPages` if everything on screen is in it. */
+  const deliver = async (blob: Blob, name: string, allPages: PageItem[] | null) => {
+    if (!(await saveBlob(blob, name))) return false;
+    if (!isNativePlatform() && isInAppBrowser()) {
+      const file = new File([blob], name, { type: blob.type });
+      setUnsureFile({ file, pages: allPages });
+    } else if (allPages) countAsDownloaded(allPages);
+    return true;
+  };
+
+  const shareUnsureFile = async () => {
+    if (!unsureFile) return;
+    const { isShared, error } = await shareFile(unsureFile.file).then(
+      (shared) => ({ isShared: shared, error: undefined }),
+      (err: unknown) => ({ isShared: false, error: err })
+    );
+    if (error) addMessage(userMessage(error, "The file could not be shared."));
+    if (!isShared) return;
+    if (unsureFile.pages) countAsDownloaded(unsureFile.pages);
+    dismissUnsureFile();
+  };
+
+  const dismissUnsureFile = () => {
+    flushSync(() => setUnsureFile(null));
+    // The pressed button is gone.
+    if (document.activeElement === document.body) focusPage(pagesRef.current[0]);
+  };
+
+  /** Open the options at the password, which says what is wrong with it. */
+  const requestPassword = () => setPasswordRequests((n) => n + 1);
+
+  const handleDownload = async (exportPages?: PageItem[]) => {
+    const pagesToExport = exportPages ?? pages;
+    if (pagesToExport.length === 0 || isExporting) return;
+    const problem = passwordProblem(password);
+    if (problem) {
+      // Keep the other messages: nothing was saved, so they still hold.
+      addMessage(problem);
+      requestPassword();
+      return;
+    }
+    const isSubset = pagesToExport.length !== pages.length;
+    const allPages = isSubset ? null : pages;
+    const { signal } = (exportAbortRef.current = new AbortController());
+    let percent = 0;
+    let isLong = false;
+    const timer = setTimeout(() => {
+      isLong = true;
+      setExportPercent(percent);
+    }, 1_000);
+    const endProgress = () => {
+      clearTimeout(timer);
+      // Its button "Cancel" goes now.
+      const hasFocus = !!document.activeElement?.closest("[data-export-progress]");
+      flushSync(() => setExportPercent(null));
+      if (hasFocus) {
+        document.querySelector<HTMLElement>("[data-download]")?.focus({ preventScroll: true });
+      }
+    };
+    setIsExporting(true);
+    announce("Building the PDF…");
+    const oldError = error;
+    setError(null);
+    // Outside of `try`, where the React Compiler accepts no conditions.
+    const sayResult = (isSaved: boolean, built: Parameters<typeof exportWarnings>[0]) => {
+      announce(isSaved ? "The PDF is ready." : NOTHING_SAVED);
+      const warnings = isSaved ? exportWarnings(built) : oldError;
+      // Files may have been added meanwhile, and have messages of their own.
+      if (warnings) addMessage(warnings);
+    };
+    try {
+      const built = await buildPdf(pagesToExport, sources, exportOptions, signal, (share) => {
+        percent = Math.floor(share * 100);
+        if (isLong) setExportPercent(percent);
+      });
+      await nextTask(); // "Cancel" may have been pressed during the last step
+      signal.throwIfAborted();
+      endProgress(); // the share sheet can stay open for long
       // Anchor download on the web, native share sheet in the Capacitor
       // apps — see src/lib/save.ts.
-      await saveBlob(blob, downloadName);
-      if (incompleteFiles.size > 0) {
-        setError(
-          `Some form text or markings in ${[...incompleteFiles].join(", ")} could not be included in the download. Check the result before you use it.`
+      const isSaved = await deliver(
+        new Blob([built.bytes as BlobPart], { type: "application/pdf" }),
+        downloadFileName(fileName, sources, isSubset),
+        allPages
+      );
+      sayResult(isSaved, built);
+    } catch (err) {
+      if (signal.aborted) {
+        if (oldError) addMessage(oldError);
+        announce(NOTHING_SAVED);
+      } else {
+        console.error(err);
+        // Nothing was saved, so what was said about the options still holds.
+        const lost = oldError?.split("\n\n").find((part) => part.startsWith(LOST_OPTIONS));
+        if (lost) addMessage(lost);
+        setAnnouncement(""); // the message below is read out by itself
+        addMessage(
+          userMessage(err, "Something went wrong while building the PDF.")
         );
       }
-    } catch (err) {
-      console.error(err);
-      setError(
-        userMessage(err, "Something went wrong while building the PDF.")
-      );
-    } finally {
-      setIsExporting(false);
     }
+    endProgress();
+    setIsExporting(false);
+  };
+
+  const splitResultRef = useRef({ message: "", warnings: "" });
+
+  /** Rejects if nothing was saved; `SplitDialog` then says why. */
+  const handleSplit = async (
+    parts: PageRange[],
+    signal: AbortSignal,
+    onProgress: (finished: number) => void
+  ) => {
+    const baseName = splitBaseName(fileName, sources);
+    const built = await buildSplit(
+      parts,
+      { pages, sources, baseName },
+      exportOptions,
+      signal,
+      onProgress
+    );
+    const savedPages = parts.reduce((n, p) => n + p.last - p.first + 1, 0);
+    const allPages = savedPages === pages.length ? pages : null;
+    if (!(await deliver(built.blob, built.fileName, allPages))) {
+      splitResultRef.current = { message: NOTHING_SAVED, warnings: error ?? "" };
+      return;
+    }
+    splitResultRef.current = {
+      message: parts.length === 1 ? "The PDF is ready." : "The files are ready.",
+      warnings: exportWarnings(built),
+    };
+  };
+
+  const leaveSplitForPassword = () => {
+    // First, because the dialog switches off everything behind it.
+    flushSync(() => setIsSplitDialogOpen(false));
+    requestPassword();
+  };
+
+  const finishSplit = () => {
+    // First, because nothing behind an open dialog is read out.
+    flushSync(() => setIsSplitDialogOpen(false));
+    const { message, warnings } = splitResultRef.current;
+    announce(message);
+    // Not before: a message about a lost password must outlive a cancel.
+    setError(null);
+    if (warnings) addMessage(warnings);
   };
 
   const closeExtractTextDialog = () => {
@@ -2486,9 +2799,10 @@ export default function PdfEditor() {
     setExtractTextDialog({ status: "loading" });
     void (async () => {
       try {
-        const text = await extractDocumentTextFromPages(
+        const text = await extractText(
           sourcesRef.current,
-          pagesRef.current
+          pagesRef.current,
+          settingsRef.current.removeHidden
         );
         if (gen !== extractTextGenRef.current) return;
         setExtractTextDialog({ status: "ready", text });
@@ -2505,7 +2819,13 @@ export default function PdfEditor() {
   // Derived values
   // -------------------------------------------------------------------------
 
-  const orderedIds = pages.map((p) => p.id);
+  // The same array until the order changes. A new one makes dnd-kit render
+  // every card again.
+  const [orderedIds, setOrderedIds] = useState<string[]>([]);
+  const isSameOrder =
+    orderedIds.length === pages.length &&
+    pages.every((page, i) => page.id === orderedIds[i]);
+  if (!isSameOrder) setOrderedIds(pages.map((page) => page.id));
 
   /**
    * True if the current state differs from what `resetChanges` would
@@ -2524,13 +2844,7 @@ export default function PdfEditor() {
     ) {
       return true;
     }
-    const sourceOrder = new Map(sources.map((s, i) => [s.id, i] as const));
-    const expected = [...pages].sort((a, b) => {
-      const sa = sourceOrder.get(a.sourceId) ?? 0;
-      const sb = sourceOrder.get(b.sourceId) ?? 0;
-      if (sa !== sb) return sa - sb;
-      return a.sourcePageIndex - b.sourcePageIndex;
-    });
+    const expected = originalOrder(pages, original);
     return pages.some((p, i) => p.id !== expected[i].id);
   })();
 
@@ -2546,11 +2860,7 @@ export default function PdfEditor() {
    */
   const selectionMode = selectedCount > 0;
 
-  const gridTemplateColumns = (() => {
-    const id = normalizeZoomId(zoomId, isMobileViewport);
-    const w = ZOOM_MIN_WIDTH[id];
-    return `repeat(auto-fill, minmax(${w}px, 1fr))`;
-  })();
+  const gridTemplateColumns = `repeat(auto-fill, minmax(${ZOOM_MIN_WIDTH[zoomId]}px, 1fr))`;
 
   /**
    * Aspect ratio for each page's preview frame, based on the current
@@ -2561,7 +2871,7 @@ export default function PdfEditor() {
   const frameAspectById = (() => {
     const out = new Map<string, number>();
     for (const p of pages) {
-      const { width, height } = orientedSize(pageSizeId, p.orientation);
+      const { width, height } = exportSize(pageSizeId, p);
       out.set(p.id, width / height);
     }
     return out;
@@ -2576,7 +2886,7 @@ export default function PdfEditor() {
   const marginFractionsById = (() => {
     const out = new Map<string, { x: number; y: number }>();
     for (const p of pages) {
-      const { width, height } = orientedSize(pageSizeId, p.orientation);
+      const { width, height } = exportSize(pageSizeId, p);
       const m = Math.max(
         0,
         Math.min(p.margin, width / 2 - 1, height / 2 - 1)
@@ -2589,96 +2899,108 @@ export default function PdfEditor() {
   // -------------------------------------------------------------------------
   // Keyboard shortcuts
   // -------------------------------------------------------------------------
+  const onKeyDown = useEffectEvent((e: KeyboardEvent) => {
+    // The fullscreen content editor owns the keyboard while open (its own
+    // Escape / undo / delete semantics), grid shortcuts must not fire.
+    if (editingPageId) return;
+    // Neither may an open dialog's keys, nor ones already dealt with.
+    if (e.defaultPrevented) return;
+    if (document.querySelector('[aria-modal="true"]')) return;
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName;
+    const type = (target as HTMLInputElement | null)?.type;
+    if (
+      (tag === "INPUT" && type !== "range" && type !== "checkbox") ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      target?.isContentEditable
+    ) {
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
+      if (pagesRef.current.length === 0) return;
+      e.preventDefault();
+      selectAll();
+      return;
+    }
+
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
+      if (pagesRef.current.length === 0) return;
+      e.preventDefault();
+      if (selectedIdsRef.current.size > 0) duplicateSelected();
+      return;
+    }
+
+    // Cmd/Ctrl+Z → undo; Cmd/Ctrl+Shift+Z or Ctrl+Y → redo. We accept
+    // both Mac (Cmd+Shift+Z) and Windows (Ctrl+Y) redo idioms.
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      if (e.shiftKey) redo();
+      else undo();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      redo();
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    // Letters only work on the pages with their buttons. Speech input types
+    // letters too, and must not turn pages from anywhere else (WCAG 2.1.4).
+    const isOnPages = !!target?.closest?.("[data-page-grid]");
+
+    switch (e.key) {
+      case "Escape":
+        clearSelection();
+        break;
+      case "Delete":
+      case "Backspace":
+        if (selectedIdsRef.current.size === 0) return;
+        e.preventDefault();
+        deleteSelected();
+        break;
+      case "r":
+      case "R":
+        if (!isOnPages || selectedIdsRef.current.size === 0) return;
+        rotateSelectedPage(90);
+        break;
+      case "l":
+      case "L":
+        if (!isOnPages || selectedIdsRef.current.size === 0) return;
+        rotateSelectedPage(-90);
+        break;
+      case "i":
+      case "I":
+        if (isOnPages && !e.repeat) insertFiles("after");
+        break;
+      case "b":
+      case "B":
+        if (isOnPages && !e.repeat) insertBlankPage("after"); // one per press
+        break;
+    }
+  });
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      // The fullscreen content editor owns the keyboard while open (its own
-      // Escape / undo / delete semantics) — grid shortcuts must not fire.
-      if (editingPageIdRef.current) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        target?.isContentEditable
-      ) {
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "a") {
-        if (pagesRef.current.length === 0) return;
-        e.preventDefault();
-        selectAll();
-        return;
-      }
-
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "d") {
-        if (pagesRef.current.length === 0) return;
-        e.preventDefault();
-        if (selectedIdsRef.current.size > 0) duplicateSelected();
-        return;
-      }
-
-      // Cmd/Ctrl+Z → undo; Cmd/Ctrl+Shift+Z or Ctrl+Y → redo. We accept
-      // both Mac (Cmd+Shift+Z) and Windows (Ctrl+Y) redo idioms.
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        if (e.shiftKey) redo();
-        else undo();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "y") {
-        e.preventDefault();
-        redo();
-        return;
-      }
-
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-
-      switch (e.key) {
-        case "Escape":
-          clearSelection();
-          break;
-        case "Delete":
-        case "Backspace":
-          if (selectedIdsRef.current.size === 0) return;
-          e.preventDefault();
-          deleteSelected();
-          break;
-        case "r":
-        case "R":
-          if (selectedIdsRef.current.size === 0) return;
-          rotateSelectedPage(90);
-          break;
-        case "l":
-        case "L":
-          if (selectedIdsRef.current.size === 0) return;
-          rotateSelectedPage(-90);
-          break;
-      }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [
-    clearSelection,
-    deleteSelected,
-    duplicateSelected,
-    redo,
-    rotateSelectedPage,
-    selectAll,
-    undo,
-  ]);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // -------------------------------------------------------------------------
   // Render
   // -------------------------------------------------------------------------
 
   return (
-    <div
-      onDragOver={hasPages ? onDragOver : undefined}
-      onDragLeave={hasPages ? onDragLeave : undefined}
-      onDrop={hasPages ? onDrop : undefined}
-      className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col gap-6 relative"
+    <main
+      className={[
+        "flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 flex flex-col gap-6 relative",
+        hasPages && "max-sm:gap-4",
+        // Room for the actions at the bottom of the screen.
+        selectedCount > 0 && "max-sm:pb-28",
+      ]
+        .filter(Boolean)
+        .join(" ")}
     >
       {showAdobeBanner && (
         // In-flow bar (not fixed) so it pushes the rest of the page down
@@ -2697,9 +3019,12 @@ export default function PdfEditor() {
           </p>
           <button
             type="button"
-            onClick={() => setShowAdobeBanner(false)}
+            onClick={(e) => {
+              focusNext(e.currentTarget);
+              setShowAdobeBanner(false);
+            }}
             aria-label="Dismiss banner"
-            className="shrink-0 rounded p-1 text-white/90 hover:bg-white/20 hover:text-white transition-colors"
+            className="relative shrink-0 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded p-1 text-white/90 hover:bg-white/20 hover:text-white transition-colors"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -2752,42 +3077,181 @@ export default function PdfEditor() {
             <span className="sm:hidden">Donate</span>
           </a>
         </div>
-        <p className="text-sm text-neutral-600 dark:text-neutral-400 max-w-2xl">
-          Drop one or more PDFs or images to combine, reorder, rotate, or remove
-          pages — then download the result. Everything happens locally in your
-          browser; your files are never uploaded anywhere.
+        <p
+          className={`text-sm text-neutral-600 dark:text-neutral-400 max-w-2xl ${hasPages ? "max-sm:hidden" : ""}`}
+        >
+          Add PDFs or images. Drag the pages into order, sign or edit them, then
+          download one PDF. Your files are never uploaded anywhere.
         </p>
       </header>
 
-      {!hasPages && !isLoading && (
-        <DropZone
-          onDrop={onDrop}
-          onDragOver={onDragOver}
-          onDragLeave={onDragLeave}
-          isDragOver={isDragOverDrop}
-          onPickFile={() => fileInputRef.current?.click()}
+      {!hasPages && !isLoading && offer && (
+        <ContinueCard
+          list={offer}
+          missing={missingFiles}
+          others={otherFiles.map((file) => file.origin.name)}
+          onOpenOthers={() => {
+            flushSync(openOtherFiles);
+            focusPage(pagesRef.current[0]); // the pressed button is gone
+          }}
+          onChooseFiles={() => pickFiles()}
+          onContinue={() => {
+            flushSync(() => applyOffer(newLoad(whereabouts()), true));
+            focusPage(pagesRef.current[0]); // the pressed button is gone
+          }}
+          onDelete={() => {
+            flushSync(deleteOffer);
+            announce("Your changes were deleted.");
+            document.querySelector<HTMLElement>("[data-add-files]")?.focus({ preventScroll: true });
+          }}
         />
       )}
 
-      {isLoading && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="rounded-2xl border border-dashed border-neutral-300 dark:border-neutral-700 p-10 flex flex-col items-center justify-center gap-3 text-neutral-600 dark:text-neutral-400"
-        >
-          <Spinner />
-          <span>{loadingMessage || "Loading…"}</span>
-        </div>
+      {!hasPages && !isLoading && (
+        <DropZone
+          isDragOver={isDragOverDrop}
+          onPickFile={() => pickFiles()}
+        />
       )}
+
+      {!hasPages && !isLoading && canUndo && (
+        <button
+          type="button"
+          onClick={() => bringPagesBack(undo)}
+          autoFocus
+          className="self-center inline-flex h-11 items-center rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-4 text-sm text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+        >
+          Undo and bring the pages back
+        </button>
+      )}
+
+      {!hasPages && !isLoading && !canUndo && canRedo && (
+        <button
+          type="button"
+          onClick={() => bringPagesBack(redo)}
+          autoFocus
+          className="self-center inline-flex h-11 items-center rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-4 text-sm text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+        >
+          Redo and bring the pages back
+        </button>
+      )}
+
+      <div
+        className={
+          isLoading
+            ? `rounded-2xl border border-dashed border-neutral-300 dark:border-neutral-700 flex items-center justify-center gap-3 text-neutral-600 dark:text-neutral-400 ${hasPages ? "p-3 text-sm" : "p-10 flex-col"}`
+            : "contents"
+        }
+      >
+        {isLoading && <Spinner />}
+        {/* Always there: screen readers only speak changes inside of it. */}
+        <span
+          role="status"
+          className={isLoading ? "min-w-0 [overflow-wrap:anywhere]" : "sr-only"}
+        >
+          {isLoading && (loadingMessage || "Loading…")}
+        </span>
+        {isLoading && (
+          <button
+            type="button"
+            onClick={cancelLoading}
+            aria-label="Cancel loading"
+            className="shrink-0 px-3 h-8 pointer-coarse:h-11 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-sm text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+          >
+            Cancel
+          </button>
+        )}
+      </div>
+      <p role="status" className="sr-only">
+        {announcement}
+      </p>
+      <div role="status" className="contents">
+        {isLeaveNoteShown && (
+          <p className="fixed inset-x-4 bottom-20 z-40 mx-auto max-w-sm rounded-lg bg-neutral-900 px-4 py-3 text-center text-sm text-white shadow-xl dark:bg-neutral-100 dark:text-neutral-900">
+            Go back again to leave this page. Changes you haven&apos;t
+            downloaded will be lost.
+          </p>
+        )}
+      </div>
 
       {error && (
         <div
           role="alert"
-          className="rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-700 dark:text-red-300 whitespace-pre-wrap"
+          ref={errorRef}
+          className="flex items-start gap-3 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/40 px-4 py-3 text-sm text-red-700 dark:text-red-300"
         >
-          {error}
+          <span className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+            {error}
+          </span>
+          <button
+            type="button"
+            onClick={(e) => {
+              focusNext(e.currentTarget);
+              setError(null);
+            }}
+            className="relative shrink-0 underline underline-offset-2 pointer-coarse:before:absolute pointer-coarse:before:-inset-3"
+          >
+            Dismiss
+          </button>
         </div>
       )}
+
+      {/* Always there, as above. */}
+      <div role="status" className="contents">
+        {backNote && hasPages && (
+          <Notice onDismiss={() => setBackNote(null)}>
+            Your changes are back.
+            {backNote.length > 0 &&
+              ` The content of ${backNote.join(", ")} is not exactly what it was, so check these pages before you use them.`}
+          </Notice>
+        )}
+        {unsureFile && (
+          <Notice onDismiss={dismissUnsureFile}>
+            This page is open inside another app, which may not have saved{" "}
+            {unsureFile.file.name}.{" "}
+            {canShareFile(unsureFile.file) ? (
+              <button
+                type="button"
+                onClick={() => void shareUnsureFile()}
+                className="underline underline-offset-2"
+              >
+                Share or save the file
+              </button>
+            ) : (
+              "If it is missing, open this page in your normal browser."
+            )}
+          </Notice>
+        )}
+        {restrictedSource?.kind === "pdf" && (
+          <Notice>
+            The owner of {restrictedSource.name} has restricted what may be done
+            with it, so it can&apos;t be part of the download.{" "}
+            <button
+              type="button"
+              onClick={() =>
+                setOwnerPrompt({ source: restrictedSource, incorrect: false, isBusy: false })
+              }
+              className="underline underline-offset-2"
+            >
+              Enter the owner&apos;s password
+            </button>
+          </Notice>
+        )}
+        {unlockedNames.length > 0 && (
+          <Notice onDismiss={() => setIsUnlockedNoticeRead(true)}>
+            {unlockedNames.length === 1
+              ? `${unlockedNames[0]} has a password. The download will not have one unless you set it.`
+              : `${unlockedNames.length} of your files have a password. The download will not have one unless you set it.`}{" "}
+            <button
+              type="button"
+              onClick={requestPassword}
+              className="underline underline-offset-2"
+            >
+              Set a password
+            </button>
+          </Notice>
+        )}
+      </div>
 
       {hasPages && (
         <>
@@ -2796,9 +3260,10 @@ export default function PdfEditor() {
             selectedCount={selectedCount}
             hasChanges={hasChanges}
             isExporting={isExporting}
+            isLoading={isLoading}
             zoomId={zoomId}
             isMobileViewport={isMobileViewport}
-            onZoomChange={setZoomId}
+            onZoomChange={setChosenZoomId}
             pageSizeId={pageSizeId}
             onPageSizeChange={setPageSizeId}
             isMetadataOpen={isMetadataOpen}
@@ -2810,15 +3275,17 @@ export default function PdfEditor() {
             password={password}
             onPasswordChange={(next) => {
               setPassword(next);
-              // Don't leave the message of a stopped download behind.
-              setError((e) => (e && e === passwordProblem(password) ? null : e));
+              dropPasswordMessage(password);
             }}
             passwordRequests={passwordRequests}
             addPageNumbers={addPageNumbers}
             onAddPageNumbersChange={setAddPageNumbers}
+            removeHidden={removeHidden}
+            onRemoveHiddenChange={setRemoveHidden}
             onExtractText={handleExtractText}
-            onAddFiles={() => fileInputRef.current?.click()}
-            onInsertBlank={insertBlankPage}
+            onSplit={() => setIsSplitDialogOpen(true)}
+            onAddFiles={() => pickFiles()}
+            onInsertBlank={addBlankFromOptions}
             onReset={resetChanges}
             onClear={clearAll}
             // Wrapped so the click event can't leak into the optional
@@ -2843,7 +3310,11 @@ export default function PdfEditor() {
             selectedCount={selectedCount}
             selectedPages={pages.filter((p) => selectedIds.has(p.id))}
             isExporting={isExporting}
-            onRotateSelected={() => rotateSelectedPage(-90)}
+            exportPercent={exportPercent}
+            onCancelExport={() => exportAbortRef.current?.abort()}
+            isLoading={isLoading}
+            onRotateSelected={rotateSelectedPage}
+            onReverseSelected={reverseSelected}
             onRotateContentSelected={rotateSelectedContent}
             onDuplicateSelected={duplicateSelected}
             onDeleteSelected={deleteSelected}
@@ -2851,6 +3322,9 @@ export default function PdfEditor() {
               void handleDownload(pages.filter((p) => selectedIds.has(p.id)))
             }
             onSetMarginForSelected={setMarginForSelected}
+            onMoveSelectedTo={moveSelectedTo}
+            onInsertFiles={insertFiles}
+            onInsertBlank={insertBlankPage}
             onSelectAll={selectAll}
             onClearSelection={clearSelection}
           />
@@ -2864,9 +3338,18 @@ export default function PdfEditor() {
             sensors={sensors}
             collisionDetection={closestCenter}
             onDragEnd={handleDragEnd}
+            accessibility={{
+              announcements,
+              screenReaderInstructions: {
+                draggable:
+                  "Press Enter to select the page. The left and right arrow keys go to the next one. To move it, press Space, use the arrow keys, and press Space again to drop it or Escape to cancel.",
+              },
+            }}
           >
             <SortableContext items={orderedIds} strategy={rectSortingStrategy}>
               <div
+                ref={gridRef}
+                data-page-grid
                 className="grid gap-4"
                 style={{ gridTemplateColumns }}
                 onClick={(e) => {
@@ -2879,6 +3362,7 @@ export default function PdfEditor() {
                     page={page}
                     displayIndex={index}
                     isSelected={selectedIds.has(page.id)}
+                    groupSize={selectedIds.has(page.id) ? selectedCount : 1}
                     selectionMode={selectionMode}
                     frameAspectRatio={frameAspectById.get(page.id) ?? 1}
                     marginFractionX={
@@ -2888,6 +3372,7 @@ export default function PdfEditor() {
                       marginFractionsById.get(page.id)?.y ?? 0
                     }
                     pageNumberPreview={addPageNumbers ? index + 1 : null}
+                    dropEdge={dropMark?.id === page.id ? dropMark.edge : null}
                     onSelect={handleSelectPage}
                     onToggleSelect={handleToggleSelect}
                     onRotatePage={handleRotatePage}
@@ -2919,12 +3404,24 @@ export default function PdfEditor() {
         onChange={onInputChange}
       />
 
-      {passwordPrompt && (
+      {/* Waits until another dialog is closed. */}
+      {passwordPrompt && !ownerPrompt && !editingPage && !extractTextDialog && !isSplitDialogOpen && (
         <PdfPasswordPromptModal
           fileName={passwordPrompt.fileName}
           incorrect={passwordPrompt.incorrect}
           onCancel={() => passwordPrompt.resolve(null)}
           onSubmit={(pw) => passwordPrompt.resolve(pw)}
+        />
+      )}
+
+      {ownerPrompt && (
+        <PdfPasswordPromptModal
+          fileName={ownerPrompt.source.name}
+          forOwner
+          isBusy={ownerPrompt.isBusy}
+          incorrect={ownerPrompt.incorrect}
+          onCancel={() => setOwnerPrompt(null)}
+          onSubmit={(pw) => void unlockAsOwner(pw)}
         />
       )}
 
@@ -2935,12 +3432,30 @@ export default function PdfEditor() {
         />
       )}
 
-      {editingPage && (
+      {isSplitDialogOpen && (
+        <SplitDialog
+          pageCount={pages.length}
+          hasPassword={password !== ""}
+          passwordProblem={passwordProblem(password)}
+          onChangePassword={leaveSplitForPassword}
+          hasPageNumbers={addPageNumbers}
+          onSplit={handleSplit}
+          onClose={() => setIsSplitDialogOpen(false)}
+          onSaved={finishSplit}
+        />
+      )}
+
+      {editingPage && editingHistory && (
         <PageAnnotationEditor
           page={editingPage}
           pageNumber={editingPageIndex + 1}
-          history={getAnnotationHistory(editingPage.id)}
-          loadImage={() => renderEditorImage(editingPage.id)}
+          history={editingHistory}
+          removeHidden={removeHidden}
+          onUnsavedText={(edits) => {
+            unsavedTextRef.current = edits ? { pageId: editingPage.id, edits } : undefined;
+            if (!edits) rememberSoon(); // it may have been thrown away
+          }}
+          loadImage={() => loadEditorImage(editingPage.id)}
           renderRegion={(crop, pixelWidth) =>
             renderEditorRegion(editingPage.id, crop, pixelWidth)
           }
@@ -2954,13 +3469,41 @@ export default function PdfEditor() {
       {hasPages && isDragOverDrop && (
         <div
           aria-hidden
-          className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center"
+          // At the bottom, so that it doesn't cover the gaps between the pages.
+          className="pointer-events-none fixed inset-0 z-50 flex items-end justify-center pb-6"
         >
           <div className="absolute inset-0 bg-blue-500/10 dark:bg-blue-400/10" />
           <div className="relative rounded-2xl border-2 border-dashed border-blue-500 dark:border-blue-400 bg-white/90 dark:bg-neutral-900/90 px-6 py-4 text-blue-700 dark:text-blue-300 shadow-xl">
-            Drop to add more files
+            {dropMark
+              ? `Drop to insert ${dropMark.side} page ${pages.findIndex((p) => p.id === dropMark.id) + 1}`
+              : "Drop to add more files"}
           </div>
         </div>
+      )}
+    </main>
+  );
+}
+
+/** Something to know that is no error, above the pages. */
+function Notice(props: { children: React.ReactNode; onDismiss?: () => void }) {
+  const { onDismiss } = props;
+  return (
+    <div
+      className="flex items-start gap-3 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 px-4 py-3 text-sm text-neutral-700 dark:text-neutral-300"
+    >
+      <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">{props.children}</p>
+      {onDismiss && (
+        <button
+          type="button"
+          aria-label="Dismiss this note"
+          onClick={() => {
+            flushSync(onDismiss);
+            focusPageOrAddFiles();
+          }}
+          className="relative pointer-coarse:before:absolute pointer-coarse:before:-inset-3 shrink-0 underline underline-offset-2"
+        >
+          Dismiss
+        </button>
       )}
     </div>
   );
@@ -2968,6 +3511,9 @@ export default function PdfEditor() {
 
 function PdfPasswordPromptModal(props: {
   fileName: string;
+  /** The file is open, but its owner restricted it. */
+  forOwner?: boolean;
+  isBusy?: boolean;
   incorrect: boolean;
   onSubmit: (password: string) => void;
   onCancel: () => void;
@@ -2975,7 +3521,10 @@ function PdfPasswordPromptModal(props: {
   const [value, setValue] = useState("");
   const [show, setShow] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
 
+  useDialogFocus(dialogRef);
+  useBackToClose(props.onCancel);
   useEffect(() => {
     inputRef.current?.focus();
   }, []);
@@ -2988,10 +3537,18 @@ function PdfPasswordPromptModal(props: {
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="pdf-password-prompt-title"
-      className="fixed inset-0 z-50 flex items-center justify-center px-4"
+      aria-describedby="pdf-password-prompt-text"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault(); // it must not also clear the selection
+        props.onCancel();
+      }}
+      className="outline-none fixed inset-0 z-50 flex items-center justify-center px-4"
     >
       <div
         className="absolute inset-0 bg-black/40 dark:bg-black/60"
@@ -3001,30 +3558,35 @@ function PdfPasswordPromptModal(props: {
         onSubmit={(e) => {
           e.preventDefault();
           if (value.length === 0) return;
+          setDirty(false);
           props.onSubmit(value);
         }}
-        className="relative w-full max-w-sm rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3"
+        className="relative w-full max-w-sm max-h-full overflow-y-auto rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3"
       >
         <div className="flex flex-col gap-1">
           <h2
             id="pdf-password-prompt-title"
             className="text-sm font-semibold text-neutral-900 dark:text-neutral-100"
           >
-            Password required
+            {props.forOwner ? "Owner's password" : "Password required"}
           </h2>
-          <p className="text-xs text-neutral-600 dark:text-neutral-400 break-words">
+          <p
+            id="pdf-password-prompt-text"
+            className="text-xs text-neutral-600 dark:text-neutral-400 break-words"
+          >
             <span className="font-medium text-neutral-800 dark:text-neutral-200">
               {props.fileName}
             </span>{" "}
-            is password-protected. Enter its password to open it.
+            {props.forOwner
+              ? "was restricted by its owner. Enter the password of the owner, which can be another one than for opening it."
+              : "is password-protected. Enter its password to open it."}
           </p>
         </div>
 
         <label className="flex flex-col gap-1 text-xs">
-          <span className="sr-only">PDF password</span>
           <div
             className={[
-              "flex items-stretch h-9 rounded-md border bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2",
+              "flex items-stretch h-9 pointer-coarse:h-11 rounded-md border bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2",
               showError
                 ? "border-red-400 dark:border-red-500 focus-within:ring-red-500"
                 : "border-neutral-200 dark:border-neutral-700 focus-within:ring-blue-500",
@@ -3039,7 +3601,10 @@ function PdfPasswordPromptModal(props: {
                 setDirty(true);
               }}
               placeholder="Enter password"
-              className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
+              aria-label="PDF password"
+              aria-invalid={showError}
+              aria-describedby={showError ? "pdf-password-error" : undefined}
+              className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-hidden"
               autoComplete="current-password"
               // Once shown, some browsers send the text to a spell checker.
               spellCheck={false}
@@ -3057,8 +3622,11 @@ function PdfPasswordPromptModal(props: {
             </button>
           </div>
           {showError && (
-            <span className="text-xs text-red-600 dark:text-red-400">
-              Incorrect password — try again.
+            <span
+              id="pdf-password-error"
+              className="text-xs text-red-600 dark:text-red-400"
+            >
+              Incorrect password. Try again.
             </span>
           )}
         </label>
@@ -3067,14 +3635,14 @@ function PdfPasswordPromptModal(props: {
           <button
             type="button"
             onClick={props.onCancel}
-            className="px-3 h-9 rounded-md text-sm font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             Cancel
           </button>
           <button
             type="submit"
-            disabled={value.length === 0}
-            className="px-4 h-9 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed"
+            disabled={value.length === 0 || props.isBusy}
+            className="px-4 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed"
           >
             Unlock
           </button>
@@ -3090,11 +3658,17 @@ function ExtractedTextModal(props: {
 }) {
   const { state, onClose } = props;
   const [copied, setCopied] = useState(false);
+  const [failure, setFailure] = useState("");
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
+  useBackToClose(props.onClose);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key !== "Escape") return;
+      e.preventDefault(); // it must not also clear the selection
+      onClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
@@ -3113,6 +3687,7 @@ function ExtractedTextModal(props: {
   if (prevState !== state) {
     setPrevState(state);
     setCopied(false);
+    setFailure("");
   }
 
   const handleCopyAll = async () => {
@@ -3120,36 +3695,45 @@ function ExtractedTextModal(props: {
     try {
       await navigator.clipboard.writeText(props.state.text);
       setCopied(true);
+      setFailure("");
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
     } catch {
       setCopied(false);
+      setFailure("Copying did not work. Select the text and copy it yourself.");
     }
   };
 
-  const handleDownloadTxt = () => {
+  const handleDownloadTxt = async () => {
     if (props.state.status !== "ready") return;
     const blob = new Blob([props.state.text], {
       type: "text/plain;charset=utf-8",
     });
-    // Fire-and-forget: saveBlob already swallows share-sheet cancels, and
-    // there is no error UI in this dialog to surface rare write failures.
-    void saveBlob(blob, "extracted-text.txt").catch(console.error);
+    try {
+      await saveBlob(blob, "extracted-text.txt");
+      setFailure("");
+    } catch (err) {
+      console.error(err);
+      setCopied(false);
+      setFailure("The file could not be saved. Copy the text instead.");
+    }
   };
 
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="extracted-text-dialog-title"
-      className="fixed inset-0 z-50 flex items-center justify-center px-4 py-6"
+      className="outline-none fixed inset-0 z-50 flex items-center justify-center px-4 py-6"
     >
       <div
         className="absolute inset-0 bg-black/40 dark:bg-black/60"
         onClick={props.onClose}
         aria-hidden
       />
-      <div className="relative w-full max-w-2xl max-h-[min(85vh,720px)] rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3 min-h-0">
+      <div className="relative w-full max-w-2xl max-h-[min(100%,720px)] overflow-y-auto rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3 min-h-0">
         <div className="flex flex-col gap-1 shrink-0">
           <h2
             id="extracted-text-dialog-title"
@@ -3157,11 +3741,17 @@ function ExtractedTextModal(props: {
           >
             Extracted text
           </h2>
-          {props.state.status === "loading" && (
-            <p className="text-xs text-neutral-600 dark:text-neutral-400">
-              Reading text from your pages…
-            </p>
-          )}
+          <p
+            role="status"
+            className={
+              props.state.status === "loading"
+                ? "text-xs text-neutral-600 dark:text-neutral-400"
+                : "sr-only"
+            }
+          >
+            {props.state.status === "loading" && "Reading text from your pages…"}
+            {props.state.status === "ready" && "The text is ready."}
+          </p>
           {props.state.status === "error" && (
             <p className="text-xs text-red-600 dark:text-red-400" role="alert">
               {props.state.message}
@@ -3172,8 +3762,6 @@ function ExtractedTextModal(props: {
         {props.state.status === "loading" && (
           <div
             className="flex items-center justify-center py-12 text-neutral-500 dark:text-neutral-400"
-            role="status"
-            aria-live="polite"
           >
             <Spinner size={28} />
           </div>
@@ -3185,15 +3773,23 @@ function ExtractedTextModal(props: {
               readOnly
               value={props.state.text}
               aria-label="Extracted document text"
-              className="flex-1 min-h-[200px] max-h-[50vh] w-full rounded-md border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100 font-mono resize-y focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="h-[200px] min-h-20 max-h-[50vh] w-full rounded-md border border-neutral-200 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 px-3 py-2 text-sm text-neutral-900 dark:text-neutral-100 font-mono resize-y focus:outline-hidden focus:ring-2 focus:ring-blue-500"
             />
             <div className="flex items-center justify-end gap-2 shrink-0 flex-wrap">
               <span className="sr-only" aria-live="polite">
                 {copied ? "Copied to clipboard" : ""}
               </span>
+              {failure && (
+                <span
+                  role="alert"
+                  className="text-xs text-red-600 dark:text-red-400 mr-auto"
+                >
+                  {failure}
+                </span>
+              )}
               {copied && (
                 <span
-                  className="text-xs text-green-600 dark:text-green-400 mr-auto"
+                  className="text-xs text-green-700 dark:text-green-400 mr-auto"
                   aria-hidden
                 >
                   Copied
@@ -3201,16 +3797,16 @@ function ExtractedTextModal(props: {
               )}
               <button
                 type="button"
-                onClick={handleDownloadTxt}
-                className="px-3 h-9 rounded-md text-sm font-medium border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-                aria-label="Download extracted text as a text file"
+                onClick={() => void handleDownloadTxt()}
+                className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                title="Save the text as a file"
               >
                 Download .txt
               </button>
               <button
                 type="button"
                 onClick={() => void handleCopyAll()}
-                className="px-3 h-9 rounded-md text-sm font-medium border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+                className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
                 aria-label="Copy all extracted text to clipboard"
               >
                 Copy all
@@ -3223,7 +3819,7 @@ function ExtractedTextModal(props: {
           <button
             type="button"
             onClick={props.onClose}
-            className="px-4 h-9 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
+            className="px-4 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700"
           >
             Close
           </button>
@@ -3234,20 +3830,15 @@ function ExtractedTextModal(props: {
 }
 
 function DropZone(props: {
-  onDrop: (e: DragEvent<HTMLElement>) => void;
-  onDragOver: (e: DragEvent<HTMLElement>) => void;
-  onDragLeave: (e: DragEvent<HTMLElement>) => void;
   isDragOver: boolean;
   onPickFile: () => void;
 }) {
   return (
     <section
-      onDrop={props.onDrop}
-      onDragOver={props.onDragOver}
-      onDragLeave={props.onDragLeave}
       onClick={props.onPickFile}
       role="button"
       tabIndex={0}
+      data-add-files
       onKeyDown={(e) => {
         if (e.key === "Enter" || e.key === " ") {
           e.preventDefault();
@@ -3289,7 +3880,7 @@ function DropZone(props: {
           </span>
         </div>
       </div>
-      <div className="text-xs text-neutral-500 dark:text-neutral-500 max-w-md">
+      <div className="text-xs text-neutral-600 dark:text-neutral-400 max-w-md">
         PDFs are merged in the order they are added. Images become one page
         each. <span className="whitespace-nowrap">.docx</span> / .txt / .md
         files are typeset into A4 pages. Nothing is uploaded.
@@ -3314,6 +3905,8 @@ function Toolbar(props: {
   selectedCount: number;
   hasChanges: boolean;
   isExporting: boolean;
+  /** Files are still being added, so a download would be incomplete. */
+  isLoading: boolean;
   zoomId: ZoomLevelId;
   isMobileViewport: boolean;
   onZoomChange: (id: ZoomLevelId) => void;
@@ -3331,7 +3924,10 @@ function Toolbar(props: {
   passwordRequests: number;
   addPageNumbers: boolean;
   onAddPageNumbersChange: (next: boolean) => void;
+  removeHidden: boolean;
+  onRemoveHiddenChange: (next: boolean) => void;
   onExtractText: () => void;
+  onSplit: () => void;
   onAddFiles: () => void;
   onInsertBlank: () => void;
   onReset: () => void;
@@ -3345,7 +3941,7 @@ function Toolbar(props: {
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-3 justify-end">
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap max-sm:w-full">
           <ZoomControl
             value={props.zoomId}
             isMobileViewport={props.isMobileViewport}
@@ -3354,13 +3950,14 @@ function Toolbar(props: {
           <div
             role="group"
             aria-label="Undo and redo"
-            className="flex items-stretch h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
+            className="flex items-stretch h-9 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
           >
             <button
               type="button"
               onClick={props.onUndo}
-              disabled={!props.canUndo}
-              className="px-2 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              // Not `disabled`: the last step must not take the focus away.
+              aria-disabled={!props.canUndo}
+              className="px-2 pointer-coarse:px-3 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
               title="Undo (Cmd/Ctrl+Z)"
               aria-label="Undo"
             >
@@ -3370,8 +3967,8 @@ function Toolbar(props: {
             <button
               type="button"
               onClick={props.onRedo}
-              disabled={!props.canRedo}
-              className="px-2 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-40 disabled:cursor-not-allowed"
+              aria-disabled={!props.canRedo}
+              className="px-2 pointer-coarse:px-3 inline-flex items-center justify-center text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 aria-disabled:opacity-40 aria-disabled:cursor-not-allowed"
               title="Redo (Cmd/Ctrl+Shift+Z)"
               aria-label="Redo"
             >
@@ -3381,7 +3978,8 @@ function Toolbar(props: {
           <button
             type="button"
             onClick={props.onAddFiles}
-            className="px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1.5"
+            data-add-files
+            className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center gap-1.5"
             title="Add more PDFs, images, Word or text files"
           >
             <PlusIcon />
@@ -3400,30 +3998,26 @@ function Toolbar(props: {
             passwordRequests={props.passwordRequests}
             addPageNumbers={props.addPageNumbers}
             onAddPageNumbersChange={props.onAddPageNumbersChange}
+            removeHidden={props.removeHidden}
+            onRemoveHiddenChange={props.onRemoveHiddenChange}
             onExtractText={props.onExtractText}
+            onSplit={props.onSplit}
+            canSplit={
+              props.pageCount > 1 && !props.isExporting && !props.isLoading
+            }
+            hasChanges={props.hasChanges}
+            onReset={props.onReset}
+            onClear={props.onClear}
           />
           <button
             type="button"
-            onClick={props.onReset}
-            disabled={!props.hasChanges}
-            className="px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 disabled:cursor-not-allowed"
-            title="Restore original order, rotations, and page edits"
-          >
-            Reset
-          </button>
-          <button
-            type="button"
-            onClick={props.onClear}
-            className="px-3 h-9 rounded-md text-sm border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
-            title="Remove all files and start over"
-          >
-            Clear
-          </button>
-          <button
-            type="button"
             onClick={props.onDownload}
-            disabled={props.isExporting || props.pageCount === 0}
-            className="px-4 h-9 rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed inline-flex items-center gap-2"
+            data-download
+            disabled={props.isLoading || props.pageCount === 0}
+            // Not `disabled`, which would take the focus away.
+            aria-disabled={props.isExporting}
+            aria-label={props.isExporting ? undefined : "Download PDF"}
+            className="px-4 h-9 pointer-coarse:h-11 max-sm:flex-1 justify-center rounded-md text-sm font-medium bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed aria-disabled:opacity-60 aria-disabled:cursor-not-allowed inline-flex items-center gap-2"
           >
             {props.isExporting ? (
               <>
@@ -3431,7 +4025,9 @@ function Toolbar(props: {
                 Exporting…
               </>
             ) : (
-              <>Download PDF</>
+              <span>
+                Download<span className="max-sm:hidden"> PDF</span>
+              </span>
             )}
           </button>
         </div>
@@ -3453,7 +4049,10 @@ function Toolbar(props: {
  *
  * Rendered by the parent as a sibling of the grid so `position: sticky`
  * keeps it pinned to the top of the viewport throughout the scroll range
- * of the page list. Buttons are icon-only for rotate page, rotate
+ * of the page list. On phones the actions sit at the bottom of the screen
+ * instead: within reach of the thumb, and the pages don't jump when the
+ * first one is selected. (No `backdrop-blur` there: it would tie the
+ * `fixed` bar to this row.) Buttons are icon-only for rotate page, rotate
  * content, duplicate, and delete to keep the row compact on narrow screens.
  */
 function SelectionBanner(props: {
@@ -3461,15 +4060,24 @@ function SelectionBanner(props: {
   selectedCount: number;
   selectedPages: PageItem[];
   isExporting: boolean;
-  onRotateSelected: () => void;
+  /** Of a download that takes long, otherwise null. */
+  exportPercent: number | null;
+  onCancelExport: () => void;
+  /** Files are still being added, so a download would be incomplete. */
+  isLoading: boolean;
+  onRotateSelected: (delta: 90 | -90) => void;
+  onReverseSelected: () => void;
   onRotateContentSelected: () => void;
   onDuplicateSelected: () => void;
   onDeleteSelected: () => void;
   onDownloadSelected: () => void;
+  onMoveSelectedTo: (position: number) => void;
+  onInsertFiles: (side: Place["side"]) => void;
+  onInsertBlank: (side: Place["side"]) => void;
   onSetMarginForSelected: (
     marginPt: number,
     opts?: { record: boolean }
-  ) => void;
+  ) => boolean;
   onSelectAll: () => void;
   onClearSelection: () => void;
 }) {
@@ -3477,28 +4085,61 @@ function SelectionBanner(props: {
   const pageLabel =
     props.pageCount === 1 ? "page" : "pages";
   return (
-    <div className="sticky top-0 z-20 -mx-4 sm:-mx-6 lg:-mx-8 px-4 sm:px-6 lg:px-8 py-2 bg-neutral-50/90 dark:bg-neutral-950/90 backdrop-blur border-b border-neutral-200 dark:border-neutral-800 flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
-      <div className="min-w-0 shrink-0 truncate text-sm font-medium sm:flex-1 sm:basis-0">
-        {props.pageCount} {pageLabel}
-        {hasSelection && (
-          <span className="ml-2 text-blue-600 dark:text-blue-400">
-            · {props.selectedCount} selected
-          </span>
-        )}
-      </div>
+    <div data-selection-bar className="sticky top-[env(safe-area-inset-top)] z-20 -mx-4 sm:-mx-6 lg:-mx-8 px-4 sm:px-6 lg:px-8 py-2 bg-neutral-50 dark:bg-neutral-950 sm:bg-neutral-50/90 sm:dark:bg-neutral-950/90 sm:backdrop-blur border-b border-neutral-200 dark:border-neutral-800 flex min-h-[53px] pointer-coarse:min-h-[61px] min-w-0 flex-wrap items-center gap-2 sm:gap-3">
+      {props.exportPercent === null ? (
+        <div className="min-w-0 flex-1 md:flex-auto truncate text-sm font-medium">
+          {props.pageCount} {pageLabel}
+          {hasSelection && (
+            <span className="ml-2 text-blue-600 dark:text-blue-400">
+              · {props.selectedCount} selected
+            </span>
+          )}
+        </div>
+      ) : (
+        <div
+          data-export-progress
+          className="min-w-0 flex-1 md:flex-auto flex items-center gap-2 text-sm font-medium"
+        >
+          <span className="tabular-nums">Building the PDF: {props.exportPercent}%</span>
+          <button
+            type="button"
+            onClick={props.onCancelExport}
+            aria-label="Cancel the download"
+            className="px-2.5 h-8 pointer-coarse:h-11 rounded-md text-xs border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
       {hasSelection && (
-        <div className="flex min-w-0 w-full flex-wrap items-center gap-2 sm:w-auto sm:justify-end">
+        <div className="flex min-w-0 items-center gap-2 max-sm:fixed max-sm:inset-x-0 max-sm:bottom-0 max-sm:justify-between max-sm:gap-1 max-sm:border-t max-sm:border-neutral-200 max-sm:bg-neutral-50 max-sm:px-2 max-sm:pt-2 max-sm:pb-[max(0.5rem,env(safe-area-inset-bottom))] max-sm:dark:border-neutral-800 max-sm:dark:bg-neutral-950">
           <EditPagesMenu
             selectedPages={props.selectedPages}
+            pageCount={props.pageCount}
             onSetMargin={props.onSetMarginForSelected}
+            onMoveTo={props.onMoveSelectedTo}
+            onInsertFiles={props.onInsertFiles}
+            onInsertBlank={props.onInsertBlank}
+            onRotateRight={() => props.onRotateSelected(90)}
+            onReverse={props.onReverseSelected}
           />
           <IconButton
-            onClick={props.onRotateSelected}
+            onClick={() => props.onRotateSelected(-90)}
             title="Rotate selected pages 90° left (L)"
             aria-label="Rotate selected pages 90° left"
           >
             <ToolbarRotateLeftIcon />
           </IconButton>
+          {/* Narrow screens have no room for it. It is in the Edit menu too. */}
+          <div className="max-lg:hidden">
+            <IconButton
+              onClick={() => props.onRotateSelected(90)}
+              title="Rotate selected pages 90° right (R)"
+              aria-label="Rotate selected pages 90° right"
+            >
+              <ToolbarRotateRightIcon />
+            </IconButton>
+          </div>
           <IconButton
             onClick={props.onRotateContentSelected}
             title="Rotate only the content 90° left on selected pages (page orientation preserved)"
@@ -3515,7 +4156,8 @@ function SelectionBanner(props: {
           </IconButton>
           <IconButton
             onClick={props.onDownloadSelected}
-            disabled={props.isExporting}
+            disabled={props.isLoading}
+            isBusy={props.isExporting}
             title="Download only the selected pages as a new PDF"
             aria-label="Download selected pages"
           >
@@ -3529,10 +4171,14 @@ function SelectionBanner(props: {
           >
             <ToolbarTrashIcon />
           </IconButton>
+        </div>
+      )}
+      {hasSelection && (
+        <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={props.onSelectAll}
-            className="px-2.5 h-8 rounded-md text-xs border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="px-2.5 h-8 pointer-coarse:h-11 rounded-md text-xs border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
             title="Select all pages (Cmd/Ctrl+A)"
           >
             Select all
@@ -3540,7 +4186,7 @@ function SelectionBanner(props: {
           <button
             type="button"
             onClick={props.onClearSelection}
-            className="px-2.5 h-8 rounded-md text-xs border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="px-2.5 h-8 pointer-coarse:h-11 rounded-md text-xs border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800"
             title="Clear selection (Esc)"
           >
             Clear selection
@@ -3562,6 +4208,8 @@ function IconButton(props: {
   "aria-label": string;
   variant?: "default" | "danger";
   disabled?: boolean;
+  /** Looks disabled as well, but keeps the focus. */
+  isBusy?: boolean;
   children: React.ReactNode;
 }) {
   const isDanger = props.variant === "danger";
@@ -3570,10 +4218,11 @@ function IconButton(props: {
       type="button"
       onClick={props.onClick}
       disabled={props.disabled}
+      aria-disabled={props.isBusy}
       title={props.title}
       aria-label={props["aria-label"]}
       className={[
-        "h-8 w-8 inline-flex items-center justify-center rounded-md text-xs border disabled:opacity-50 disabled:cursor-not-allowed",
+        "shrink-0 h-8 w-8 pointer-coarse:h-11 pointer-coarse:w-11 inline-flex items-center justify-center rounded-md text-xs border disabled:opacity-50 disabled:cursor-not-allowed aria-disabled:opacity-50 aria-disabled:cursor-not-allowed",
         isDanger
           ? "border-red-200 dark:border-red-900/60 bg-white dark:bg-neutral-900 text-red-700 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/30"
           : "border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800",
@@ -3605,7 +4254,10 @@ function IconButton(props: {
 function useClampedMenuOffset(open: boolean) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const [leftPx, setLeftPx] = useState<number | null>(null);
+  const [position, setPosition] = useState<{
+    left: string;
+    maxHeight: string;
+  } | null>(null);
 
   // Reset the measured offset when the menu closes so the next open
   // re-measures from scratch. Done in render (not an effect) to avoid a
@@ -3613,7 +4265,7 @@ function useClampedMenuOffset(open: boolean) {
   const [prevOpen, setPrevOpen] = useState(open);
   if (prevOpen !== open) {
     setPrevOpen(open);
-    if (!open) setLeftPx(null);
+    if (!open) setPosition(null);
   }
 
   useEffect(() => {
@@ -3635,7 +4287,17 @@ function useClampedMenuOffset(open: boolean) {
       if (overflowRight > 0) left -= overflowRight;
       const minLeft = margin - btnRect.left;
       if (left < minLeft) left = minLeft;
-      setLeftPx(left);
+      // Too tall for the window: scroll inside the menu. On phones the one
+      // at the bottom of the screen opens upwards.
+      const gap = btnRect.top - menu.getBoundingClientRect().bottom;
+      const space =
+        gap >= 0
+          ? btnRect.top - gap - margin
+          : window.innerHeight - btnRect.bottom - 4 - margin;
+      setPosition({
+        left: `${left}px`,
+        maxHeight: `${Math.max(240, space)}px`,
+      });
     };
     compute();
     window.addEventListener("resize", compute);
@@ -3648,10 +4310,10 @@ function useClampedMenuOffset(open: boolean) {
   // `visibility: hidden` (rather than not rendering) is required so the
   // menu has real layout we can measure.
   const style: CSSProperties =
-    leftPx != null
-      ? { left: `${leftPx}px`, right: "auto" }
+    position != null
+      ? { ...position, right: "auto", overflowY: "auto" }
       : { visibility: "hidden" };
-  return { buttonRef, menuRef, style, isShown: leftPx != null };
+  return { buttonRef, menuRef, style, isShown: position != null };
 }
 
 function OptionsMenu(props: {
@@ -3668,12 +4330,21 @@ function OptionsMenu(props: {
   passwordRequests: number;
   addPageNumbers: boolean;
   onAddPageNumbersChange: (next: boolean) => void;
+  removeHidden: boolean;
+  onRemoveHiddenChange: (next: boolean) => void;
   onExtractText: () => void;
+  onSplit: () => void;
+  /** There is more than one page, and no download or file load is running. */
+  canSplit: boolean;
+  hasChanges: boolean;
+  onReset: () => void;
+  onClear: () => void;
 }) {
   const [open, setOpen] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const passwordRef = useRef<HTMLInputElement>(null);
+  const problemRef = useRef<HTMLParagraphElement>(null);
   const problem = passwordProblem(props.password);
 
   const [seenRequests, setSeenRequests] = useState(props.passwordRequests);
@@ -3688,49 +4359,66 @@ function OptionsMenu(props: {
     isShown,
   } = useClampedMenuOffset(open);
 
+  // However the menu was closed, the password is hidden the next time.
+  if (!open && showPassword) setShowPassword(false);
+
   const answeredRequests = useRef(props.passwordRequests);
   useEffect(() => {
     // The menu can only take the focus once it has been measured and shown.
     if (!isShown || answeredRequests.current === props.passwordRequests) return;
     answeredRequests.current = props.passwordRequests;
     passwordRef.current?.focus();
+    // In a low window the menu scrolls, and the message is below the field.
+    problemRef.current?.scrollIntoView({ block: "nearest" });
   }, [isShown, props.passwordRequests]);
 
   useEffect(() => {
     if (!open) return;
+    // Not `mousedown`: Safari on iPhone sends none for a tap on plain text.
     const onDocClick = (e: MouseEvent) => {
-      if (!ref.current) return;
-      // Clicks inside the menu (including its inputs) must NOT close it —
-      // password/filename typing would be impossible if mousedown on an
-      // input bubbled up to the document listener before focus moved in.
-      if (!ref.current.contains(e.target as Node)) setOpen(false);
+      if (hasLeftMenu(ref.current, e.target as Element)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return; // for a dialog in front
+      e.preventDefault(); // it must not also clear the selection
+      buttonRef.current?.focus();
+      setOpen(false);
     };
-    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("pointerdown", onDocClick, true);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("pointerdown", onDocClick, true);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open]);
+  }, [open, buttonRef]);
+
+  /** The chosen item disappears, so the focus goes back to the button. */
+  const close = () => {
+    buttonRef.current?.focus();
+    setOpen(false);
+  };
 
   return (
-    <div ref={ref} className="relative">
+    <div
+      ref={ref}
+      data-open-menu={open || undefined}
+      className="relative"
+      onBlur={(e) => {
+        if (hasLeftMenu(e.currentTarget, e.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         ref={buttonRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
         aria-expanded={open}
         className={[
-          "px-3 h-9 rounded-md text-sm border inline-flex items-center gap-1.5",
+          "px-3 h-9 pointer-coarse:h-11 rounded-md text-sm border inline-flex items-center gap-1.5",
           open
             ? "border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300"
             : "border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 hover:bg-neutral-100 dark:hover:bg-neutral-800",
         ].join(" ")}
-        title="Output size, blank page, metadata, extract text"
+        title="Paper size, password, page numbers, split, extract text and more"
       >
         Options
         <ChevronDownIcon />
@@ -3739,9 +4427,10 @@ function OptionsMenu(props: {
       {open && (
         <div
           ref={menuRef}
-          role="menu"
+          role="group"
+          aria-label="Options"
           style={menuStyle}
-          className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 w-72 max-w-[calc(100vw-1rem)] z-30 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-lg p-3 flex flex-col gap-3"
+          className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 w-72 max-w-[calc(100vw-1rem)] z-30 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-lg p-3 flex flex-col gap-2 *:shrink-0 overscroll-contain"
         >
           <div className="flex flex-col gap-1.5">
             <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
@@ -3757,13 +4446,14 @@ function OptionsMenu(props: {
             <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
               File name
             </span>
-            <div className="flex items-stretch h-8 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
+            <div className="flex items-stretch h-8 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
               <input
                 type="text"
                 value={props.fileName}
+                aria-label="File name"
                 placeholder="merged"
                 onChange={(e) => props.onFileNameChange(e.target.value)}
-                className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
+                className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-hidden"
                 spellCheck={false}
                 autoComplete="off"
               />
@@ -3776,18 +4466,19 @@ function OptionsMenu(props: {
             <label className="flex flex-col gap-1 text-xs">
               <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
                 Password{" "}
-                <span className="text-neutral-400 dark:text-neutral-500 normal-case font-normal tracking-normal">
+                <span className="normal-case font-normal tracking-normal">
                   (optional)
                 </span>
               </span>
-              <div className="flex items-stretch h-8 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500 has-[[aria-invalid=true]]:border-red-500">
+              <div className="flex items-stretch h-8 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500 has-[[aria-invalid=true]]:border-red-500">
                 <input
                   ref={passwordRef}
                   type={showPassword ? "text" : "password"}
                   value={props.password}
+                  aria-label="Password (optional)"
                   placeholder="Leave empty for no password"
                   onChange={(e) => props.onPasswordChange(e.target.value)}
-                  className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-none"
+                  className="flex-1 min-w-0 px-2 bg-transparent text-sm focus:outline-hidden"
                   autoComplete="new-password"
                   // Once shown, some browsers send the text to a spell checker.
                   spellCheck={false}
@@ -3809,6 +4500,7 @@ function OptionsMenu(props: {
             </label>
             {/* Always there, so that screen readers announce what appears. */}
             <p
+              ref={problemRef}
               id="export-password-problem"
               role="status"
               className="text-xs text-red-600 dark:text-red-400"
@@ -3822,14 +4514,41 @@ function OptionsMenu(props: {
               checked={props.addPageNumbers}
               onChange={(e) => props.onAddPageNumbersChange(e.target.checked)}
               aria-label="Add page numbers"
-              className="mt-0.5 h-4 w-4 accent-blue-600"
+              aria-describedby="page-numbers-hint"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
             />
             <span className="flex flex-col gap-0.5">
               <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
                 Add page numbers
               </span>
-              <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
+              <span
+                id="page-numbers-hint"
+                className="text-[11px] text-neutral-500 dark:text-neutral-400"
+              >
                 Stamped bottom-center on every exported page.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={props.removeHidden}
+              onChange={(e) => props.onRemoveHiddenChange(e.target.checked)}
+              aria-label="Remove hidden content"
+              aria-describedby="remove-hidden-hint"
+              className="mt-0.5 h-4 w-4 shrink-0 accent-blue-600"
+            />
+            <span className="flex flex-col gap-0.5">
+              <span className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium">
+                Remove hidden content
+              </span>
+              <span
+                id="remove-hidden-hint"
+                className="text-[11px] text-neutral-500 dark:text-neutral-400"
+              >
+                Saves pages as pictures, so nothing under a whiteout, outside a
+                cropped page or on a hidden layer stays in the file. Text can&apos;t
+                be selected any more, and the file may be larger.
               </span>
             </span>
           </label>
@@ -3837,35 +4556,68 @@ function OptionsMenu(props: {
           <button
             type="button"
             onClick={() => {
+              close();
               props.onInsertBlank();
-              setOpen(false);
             }}
-            className="text-left px-2 h-9 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             Add blank page
           </button>
           <button
             type="button"
             onClick={() => {
+              close();
               props.onToggleMetadata();
-              setOpen(false);
             }}
-            aria-pressed={props.isMetadataOpen}
-            className="text-left px-2 h-9 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            aria-expanded={props.isMetadataOpen}
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             {props.isMetadataOpen ? "Hide" : "Edit"} metadata
           </button>
           <div className="h-px bg-neutral-200 dark:bg-neutral-800" />
           <button
             type="button"
-            role="menuitem"
             onClick={() => {
-              props.onExtractText();
-              setOpen(false);
+              close();
+              props.onSplit();
             }}
-            className="text-left px-2 h-9 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 w-full"
+            disabled={!props.canSplit}
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Save the pages as several PDFs"
+          >
+            Split into files
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              props.onExtractText();
+            }}
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 w-full"
           >
             Extract text
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              props.onReset();
+            }}
+            disabled={!props.hasChanges}
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 disabled:cursor-not-allowed"
+            title="Bring back the original order, rotation, margins and content"
+          >
+            Undo all changes
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              close();
+              props.onClear();
+            }}
+            className="text-left px-2 h-9 pointer-coarse:h-11 rounded-md text-sm text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40"
+          >
+            Remove all pages
           </button>
         </div>
       )}
@@ -3875,9 +4627,8 @@ function OptionsMenu(props: {
 
 /**
  * "Edit page / Edit pages" dropdown shown in the selection banner when at
- * least one page is selected. Currently exposes a single property —
- * per-page margin — but is the intended home for future per-page
- * settings (custom page size override, crop, etc.).
+ * least one page is selected: margin, moving, inserting next to the
+ * selection, turning and reversing.
  *
  * Margin is expressed in millimeters in the UI (slider + numeric input)
  * and converted to PDF points internally by the parent. The slider drag
@@ -3885,12 +4636,121 @@ function OptionsMenu(props: {
  * is committed with a history entry on `pointerup` / `blur` so the whole
  * drag collapses into a single Undo step.
  */
+/** Moving pages without dragging: easier over long distances and on phones. */
+function MovePagesField(props: {
+  count: number;
+  pageCount: number;
+  onMoveTo: (position: number) => void;
+}) {
+  const id = useId();
+  const [value, setValue] = useState("");
+  const position = Number(value);
+  const isValid =
+    Number.isInteger(position) && position >= 1 && position <= props.pageCount;
+  return (
+    <form
+      className="flex flex-col gap-1.5 border-t border-neutral-200 dark:border-neutral-800 pt-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (isValid) props.onMoveTo(position);
+      }}
+    >
+      <label
+        htmlFor={id}
+        className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium"
+      >
+        {props.count === 1 ? "Move to page" : `Move ${props.count} pages to page`}
+      </label>
+      <div className="flex items-center gap-2">
+        <input
+          id={id}
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={props.pageCount}
+          step={1}
+          value={value}
+          placeholder={`1 to ${props.pageCount}`}
+          onChange={(e) => setValue(e.target.value)}
+          className="h-8 pointer-coarse:h-11 min-w-0 flex-1 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 px-2 text-sm pointer-coarse:text-base tabular-nums focus:outline-hidden focus:ring-2 focus:ring-blue-500"
+        />
+        <button
+          type="submit"
+          disabled={!isValid}
+          className="h-8 pointer-coarse:h-11 rounded-md bg-blue-600 px-3 text-xs font-medium text-white hover:bg-blue-700 disabled:opacity-40"
+        >
+          Move
+        </button>
+      </div>
+    </form>
+  );
+}
+
+/**
+ * Whether Tab or a click went on to something that the open menu may cover. A
+ * dialog, such as the question for a password, gives the focus back to the menu.
+ */
+function hasLeftMenu(menu: Element | null, to: Element | null): boolean {
+  return !!menu && !!to && !menu.contains(to) && !to.closest("[aria-modal]");
+}
+
+/** Adding something next to the selected pages instead of at the end. */
+function InsertButtons(props: {
+  count: number;
+  onInsertFiles: (side: Place["side"]) => void;
+  onInsertBlank: (side: Place["side"]) => void;
+}) {
+  const id = useId();
+  const rows = [
+    { what: "Files", name: "files", key: "I", insert: props.onInsertFiles },
+    { what: "Blank page", name: "a blank page", key: "B", insert: props.onInsertBlank },
+  ];
+  const selection = props.count === 1 ? "the selected page" : "the selected pages";
+  return (
+    <div
+      role="group"
+      aria-labelledby={id}
+      className="flex flex-col gap-1.5 border-t border-neutral-200 dark:border-neutral-800 pt-3"
+    >
+      <span
+        id={id}
+        className="text-xs uppercase tracking-wide text-neutral-500 dark:text-neutral-400 font-medium"
+      >
+        Insert
+      </span>
+      {rows.map(({ what, name, key, insert }) => (
+        <div key={what} className="flex items-center gap-2 text-xs">
+          <span className="flex-1">{what}</span>
+          {(["Before", "After"] as const).map((label) => (
+            <button
+              key={label}
+              type="button"
+              onClick={() => insert(label === "Before" ? "before" : "after")}
+              aria-label={`Insert ${name} ${label.toLowerCase()} ${selection}`}
+              title={`Insert ${name} ${label.toLowerCase()} ${selection}${label === "After" ? ` (${key})` : ""}`}
+              className="h-8 pointer-coarse:h-11 w-20 rounded-md border border-neutral-200 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function EditPagesMenu(props: {
   selectedPages: PageItem[];
+  pageCount: number;
+  onMoveTo: (position: number) => void;
+  onInsertFiles: (side: Place["side"]) => void;
+  onInsertBlank: (side: Place["side"]) => void;
+  onRotateRight: () => void;
+  onReverse: () => void;
   onSetMargin: (
     marginPt: number,
     opts?: { record: boolean }
-  ) => void;
+  ) => boolean;
 }) {
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -3921,24 +4781,33 @@ function EditPagesMenu(props: {
    * pending edit — show the committed value from props".
    */
   const [draftMm, setDraftMm] = useState<number | null>(null);
+  /** What is being typed in the number field; may be empty or incomplete. */
+  const [draftText, setDraftText] = useState<string | null>(null);
+  // One undo step for a whole drag or a typed number: only its first change
+  // is recorded.
+  const isRecordedRef = useRef(false);
   const valueMm = draftMm ?? currentMm;
 
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
-      if (!ref.current) return;
-      if (!ref.current.contains(e.target as Node)) setOpen(false);
+      if (hasLeftMenu(ref.current, e.target as Element)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key !== "Escape" || e.defaultPrevented) return; // for a dialog in front
+      e.preventDefault(); // it must not also clear the selection
+      buttonRef.current?.focus();
+      setOpen(false);
     };
-    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("pointerdown", onDocClick, true);
     document.addEventListener("keydown", onKey);
     return () => {
-      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("pointerdown", onDocClick, true);
       document.removeEventListener("keydown", onKey);
+      // The field is gone without having lost the focus first.
+      isRecordedRef.current = false;
     };
-  }, [open]);
+  }, [open, buttonRef]);
 
   // Whenever the selection changes, discard any in-progress draft so the
   // displayed value always reflects what the selection actually holds.
@@ -3950,46 +4819,65 @@ function EditPagesMenu(props: {
   if (prevSelectionKey !== selectionKey) {
     setPrevSelectionKey(selectionKey);
     setDraftMm(null);
+    setDraftText(null);
   }
 
-  const commit = (mm: number) => {
-    const clamped = Math.max(0, Math.min(MAX_MARGIN_MM, mm));
-    props.onSetMargin(clamped * PT_PER_MM, { record: true });
-    setDraftMm(null);
+  /** Inserting leads to the new pages, which the menu would cover. */
+  const close = () => {
+    buttonRef.current?.focus();
+    setOpen(false);
   };
 
-  const previewLive = (mm: number) => {
+  const shownText = draftText ?? (mixed && draftMm === null ? "" : `${valueMm}`);
+
+  const change = (mm: number) => {
     const clamped = Math.max(0, Math.min(MAX_MARGIN_MM, mm));
     setDraftMm(clamped);
-    props.onSetMargin(clamped * PT_PER_MM, { record: false });
+    const isChanged = props.onSetMargin(clamped * PT_PER_MM, {
+      record: !isRecordedRef.current,
+    });
+    if (isChanged) isRecordedRef.current = true;
+  };
+  const endChange = () => {
+    isRecordedRef.current = false;
+    setDraftMm(null);
+    setDraftText(null);
   };
 
   return (
-    <div ref={ref} className="relative">
+    <div
+      ref={ref}
+      data-open-menu={open || undefined}
+      className="relative"
+      onBlur={(e) => {
+        if (hasLeftMenu(e.currentTarget, e.relatedTarget)) setOpen(false);
+      }}
+    >
       <button
         ref={buttonRef}
         type="button"
         onClick={() => setOpen((v) => !v)}
-        aria-haspopup="menu"
         aria-expanded={open}
         className={[
-          "px-2.5 h-8 rounded-md text-xs border inline-flex items-center gap-1.5",
+          "px-2.5 max-sm:px-2 h-8 pointer-coarse:h-11 whitespace-nowrap rounded-md text-xs border inline-flex items-center gap-1.5",
           open
             ? "border-blue-300 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300"
             : "border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800",
         ].join(" ")}
         title="Edit properties of the selected pages"
+        aria-label={label}
       >
-        {label}
+        Edit<span className="max-sm:hidden">{label.replace("Edit", "")}</span>
         <ChevronDownIcon />
       </button>
 
       {open && (
         <div
           ref={menuRef}
-          role="menu"
+          role="group"
+          aria-label="Selected pages"
           style={menuStyle}
-          className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 w-72 max-w-[calc(100vw-1rem)] z-30 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-lg p-3 flex flex-col gap-3"
+          className="absolute left-0 sm:left-auto sm:right-0 top-full mt-1 max-sm:top-auto max-sm:bottom-full max-sm:mb-3 w-72 max-w-[calc(100vw-1rem)] z-30 rounded-md border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-lg p-3 flex flex-col gap-3"
         >
           <div className="flex flex-col gap-1.5">
             <div className="flex items-baseline">
@@ -4004,45 +4892,37 @@ function EditPagesMenu(props: {
                 max={MAX_MARGIN_MM}
                 step={1}
                 value={valueMm}
-                onChange={(e) => previewLive(Number(e.target.value))}
-                onPointerUp={(e) =>
-                  commit(Number((e.target as HTMLInputElement).value))
-                }
-                onKeyUp={(e) => {
-                  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
-                    commit(Number((e.target as HTMLInputElement).value));
-                  }
-                }}
+                onChange={(e) => change(Number(e.target.value))}
+                onPointerUp={endChange}
+                onKeyUp={endChange}
+                onBlur={endChange}
                 className="flex-1 accent-blue-600"
                 aria-label="Page margin in millimeters"
               />
-              <div className="flex items-stretch h-7 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
+              <div className="flex items-stretch h-7 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden focus-within:ring-2 focus-within:ring-blue-500">
                 <input
+                  aria-label="Margin in millimetres"
                   type="number"
                   min={0}
                   max={MAX_MARGIN_MM}
                   step={1}
-                  value={valueMm}
-                  placeholder={mixed ? "—" : undefined}
+                  value={shownText}
+                  placeholder={mixed ? "mixed" : undefined}
                   onChange={(e) => {
-                    const raw = e.target.value;
-                    if (raw === "") {
-                      setDraftMm(0);
-                      return;
+                    setDraftText(e.target.value);
+                    const next = Number(e.target.value);
+                    if (e.target.value !== "" && Number.isFinite(next)) {
+                      change(next);
                     }
-                    const next = Number(raw);
-                    if (!Number.isFinite(next)) return;
-                    previewLive(next);
                   }}
-                  onBlur={() => commit(valueMm)}
+                  onBlur={endChange}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
-                      commit(valueMm);
-                      (e.target as HTMLInputElement).blur();
+                      e.currentTarget.blur();
                     }
                   }}
-                  className="w-12 px-1.5 text-xs tabular-nums bg-transparent focus:outline-none text-right"
+                  className="w-12 px-1.5 text-xs tabular-nums bg-transparent focus:outline-hidden text-right"
                 />
                 <span className="px-1.5 inline-flex items-center text-[11px] text-neutral-500 dark:text-neutral-400 bg-neutral-50 dark:bg-neutral-800 border-l border-neutral-200 dark:border-neutral-700 select-none">
                   mm
@@ -4059,20 +4939,51 @@ function EditPagesMenu(props: {
                 {(mixed || count !== 1) && (
                   <span className="text-[11px] text-neutral-500 dark:text-neutral-400">
                     {mixed
-                      ? "Pages have different margins — editing applies one value"
+                      ? "Margins differ. A new value applies to all."
                       : `Applies to ${count} selected pages`}
                   </span>
                 )}
-                {valueMm !== 0 && (
+                {(mixed || valueMm !== 0) && (
                   <button
                     type="button"
-                    onClick={() => commit(0)}
-                    className="text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
+                    onClick={(e) => {
+                      focusNext(e.currentTarget);
+                      change(0);
+                      endChange();
+                    }}
+                    className="relative pointer-coarse:before:absolute pointer-coarse:before:-inset-x-3 pointer-coarse:before:-inset-y-3.5 text-[11px] text-blue-600 dark:text-blue-400 hover:underline"
                   >
                     Reset
                   </button>
                 )}
               </div>
+            )}
+          </div>
+          <MovePagesField
+            count={count}
+            pageCount={props.pageCount}
+            onMoveTo={props.onMoveTo}
+          />
+          <InsertButtons
+            count={count}
+            onInsertFiles={(side) => {
+              close();
+              props.onInsertFiles(side);
+            }}
+            onInsertBlank={(side) => {
+              close();
+              props.onInsertBlank(side);
+            }}
+          />
+          <div className="flex gap-2 border-t border-neutral-200 dark:border-neutral-800 pt-3">
+            <button type="button" onClick={props.onRotateRight} className="h-8 pointer-coarse:h-11 flex-1 inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-200 dark:border-neutral-700 px-2 text-xs hover:bg-neutral-100 dark:hover:bg-neutral-800">
+              <ToolbarRotateRightIcon />
+              Rotate right
+            </button>
+            {count > 1 && (
+              <button type="button" onClick={props.onReverse} title="Last page first, for scans that came out backwards" className="h-8 pointer-coarse:h-11 flex-1 inline-flex items-center justify-center gap-1.5 rounded-md border border-neutral-200 dark:border-neutral-700 px-2 text-xs hover:bg-neutral-100 dark:hover:bg-neutral-800">
+                Reverse order
+              </button>
             )}
           </div>
         </div>
@@ -4092,7 +5003,7 @@ function MetadataPanel(props: {
         label="Title"
         value={value.title}
         onChange={(title) => onChange({ ...value, title })}
-        placeholder="(uses filename if empty)"
+        placeholder="Document title"
       />
       <MetadataField
         label="Author"
@@ -4126,16 +5037,16 @@ function MetadataField(props: {
         value={props.value}
         placeholder={props.placeholder}
         onChange={(e) => props.onChange(e.target.value)}
-        className="h-8 px-2 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+        className="h-8 pointer-coarse:h-11 px-2 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-sm focus:outline-hidden focus:ring-2 focus:ring-blue-500"
       />
     </label>
   );
 }
 
 /**
- * Output paper size selector — segmented control between A3 / A4 / A5.
- * Rendered inside the Options dropdown since it is a setting the user
- * typically picks once per session.
+ * Output paper size selector: segmented control.
+ * Rendered inside the Options dropdown since most users keep the default. Like
+ * every option it belongs to one document and starts afresh with the next.
  */
 function PageSizeControl(props: {
   value: PageSizeId;
@@ -4145,7 +5056,7 @@ function PageSizeControl(props: {
     <div
       role="group"
       aria-label="Output page size"
-      className="flex items-stretch h-8 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden w-full"
+      className="flex items-stretch h-8 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden w-full"
     >
       {PAGE_SIZE_IDS.map((id) => {
         const active = id === props.value;
@@ -4155,12 +5066,16 @@ function PageSizeControl(props: {
             type="button"
             onClick={() => props.onChange(id)}
             className={[
-              "flex-1 px-3 text-xs font-semibold tabular-nums",
+              "flex-auto px-2 text-xs font-semibold tabular-nums",
               active
                 ? "bg-blue-600 text-white"
                 : "text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800",
             ].join(" ")}
-            title={`Export every page at ${id}`}
+            title={
+              id === "Original"
+                ? "Keep the paper size of every PDF page"
+                : `Fit every page to ${id}`
+            }
             aria-pressed={active}
           >
             {id}
@@ -4189,7 +5104,7 @@ function ZoomControl(props: {
     <div
       role="group"
       aria-label="Thumbnail size"
-      className="flex items-stretch h-9 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
+      className="flex items-stretch h-9 pointer-coarse:h-11 rounded-md border border-neutral-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 overflow-hidden"
     >
       {levels.map((level) => {
         const active = level.id === activeId;
@@ -4306,6 +5221,14 @@ function ToolbarRotateLeftIcon() {
       <path d="M3 12a9 9 0 1 0 3-6.7" />
       <polyline points="3 4 3 10 9 10" />
     </svg>
+  );
+}
+
+function ToolbarRotateRightIcon() {
+  return (
+    <span className="-scale-x-100">
+      <ToolbarRotateLeftIcon />
+    </span>
   );
 }
 

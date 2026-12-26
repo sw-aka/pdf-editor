@@ -57,6 +57,8 @@ const securityHeaders = [
 
 const nextConfig: NextConfig = {
   poweredByHeader: false,
+  // It would cover the first button of the bar at the bottom on phones.
+  devIndicators: false,
   reactCompiler: true,
   ...(isCapacitorBuild && {
     output: "export",

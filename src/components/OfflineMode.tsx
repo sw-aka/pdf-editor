@@ -18,16 +18,21 @@
  * entirely.
  */
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { userMessage } from "@/lib/app-files";
 import {
   disableOfflineMode,
   enableOfflineMode,
+  hasOfflineCopy,
   isOfflineModeEnabled,
   isOfflineModeSupported,
+  OFFLINE_MODE_STORAGE_KEY,
+  removeUnfinishedDownload,
   syncOfflineCache,
 } from "@/lib/offline";
 import { isNativePlatform } from "@/lib/save";
+import { useDialogFocus } from "./use-dialog-focus";
+import { useBackToClose } from "@/lib/open-layers";
 
 type OfflineStatus = "off" | "downloading" | "on";
 
@@ -42,17 +47,57 @@ export default function OfflineMode() {
   );
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** The user used the switch: a check started before says nothing any more. */
+  const switched = useRef(false);
 
   useEffect(() => {
-    // Refresh the cached copy so a new deploy is re-downloaded while
-    // online. Internally a no-op when unsupported, disabled, or offline.
-    void syncOfflineCache();
+    if (!supported) return;
+    if (!isOfflineModeEnabled()) {
+      void removeUnfinishedDownload();
+      return;
+    }
+    const refresh = async () => {
+      const stored = await hasOfflineCopy();
+      if (!stored) setStatus("downloading");
+      // Refresh the cached copy so a new deploy is re-downloaded while
+      // online. Never throws, and does nothing when offline.
+      await syncOfflineCache();
+      if (stored || switched.current) return;
+      if (!isOfflineModeEnabled()) {
+        setStatus("off"); // turned off in another tab meanwhile
+        return;
+      }
+      const complete = await hasOfflineCopy();
+      if (switched.current) return;
+      if (complete) {
+        setStatus("on");
+        return;
+      }
+      await disableOfflineMode().catch(() => {});
+      setStatus("off");
+      setError(
+        "The browser removed the stored copy of the app, and downloading it again failed. Turn offline mode on again to retry."
+      );
+    };
+    void refresh();
+  }, [supported]);
+
+  useEffect(() => {
+    // Another tab turned it on or off (no key: all site data was cleared).
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== null && event.key !== OFFLINE_MODE_STORAGE_KEY) return;
+      setStatus(isOfflineModeEnabled() ? "on" : "off");
+      setError(null);
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
   }, []);
 
   if (!supported) return null;
 
   const handleToggle = () => {
     if (status === "downloading") return;
+    switched.current = true;
     if (status === "on") {
       setConfirming(true);
       return;
@@ -62,6 +107,10 @@ export default function OfflineMode() {
     enableOfflineMode()
       .then(() => setStatus("on"))
       .catch((err: unknown) => {
+        if (isOfflineModeEnabled()) {
+          setStatus("on"); // another tab managed to
+          return;
+        }
         setStatus("off");
         setError(
           userMessage(
@@ -80,7 +129,7 @@ export default function OfflineMode() {
       .catch(() => {
         // Unregistering practically can't fail; if it somehow does, the
         // toggle stays on so the UI never lies about the stored state.
-        setError("Turning offline mode off failed — please try again.");
+        setError("Turning offline mode off failed. Please try again.");
       });
   };
 
@@ -95,21 +144,14 @@ export default function OfflineMode() {
         <span className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
           Offline mode
         </span>
-        {status === "downloading" ? (
-          <span role="status" aria-live="polite">
-            Downloading the app to this device…
-          </span>
-        ) : isOn ? (
-          <span role="status" aria-live="polite">
-            Available offline — this site now works without an internet
-            connection, even if you close it and come back later.
-          </span>
-        ) : (
-          <span>
-            Store the whole app on this device so it keeps working without an
-            internet connection.
-          </span>
-        )}
+        {/* Always there: screen readers only speak changes inside of it. */}
+        <span role="status">
+          {status === "downloading"
+            ? "Downloading the app to this device…"
+            : isOn
+              ? "Available offline: this site now works without an internet connection, even if you close it and come back later."
+              : "Store the whole app on this device so it keeps working without an internet connection."}
+        </span>
         {error && (
           <span role="alert" className="text-red-600 dark:text-red-400">
             {error}
@@ -123,7 +165,8 @@ export default function OfflineMode() {
         aria-checked={isOn}
         aria-label="Offline mode"
         title={isOn ? "Turn offline mode off" : "Turn offline mode on"}
-        disabled={status === "downloading"}
+        // Not `disabled`, which would take the focus away.
+        aria-disabled={status === "downloading"}
         onClick={handleToggle}
         className={[
           "relative shrink-0 mt-0.5 h-6 w-11 rounded-full transition-colors",
@@ -132,7 +175,7 @@ export default function OfflineMode() {
             ? "cursor-wait bg-blue-400 dark:bg-blue-500/70"
             : isOn
               ? "bg-blue-600"
-              : "bg-neutral-300 dark:bg-neutral-700",
+              : "bg-neutral-500 dark:bg-neutral-700",
         ].join(" ")}
       >
         <span
@@ -158,18 +201,29 @@ function TurnOffConfirmDialog(props: {
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useDialogFocus(dialogRef);
+  useBackToClose(props.onCancel);
   return (
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-labelledby="offline-mode-off-title"
-      className="fixed inset-0 z-50 flex items-center justify-center px-4"
+      aria-describedby="offline-mode-off-text"
+      onKeyDown={(e) => {
+        if (e.key !== "Escape") return;
+        e.preventDefault(); // it must not also clear the selection
+        props.onCancel();
+      }}
+      className="outline-none fixed inset-0 z-50 flex items-center justify-center px-4"
     >
       <div
         className="absolute inset-0 bg-black/40 dark:bg-black/60"
         onClick={props.onCancel}
       />
-      <div className="relative w-full max-w-sm rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3">
+      <div className="relative w-full max-w-sm max-h-full overflow-y-auto rounded-xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 shadow-xl p-4 flex flex-col gap-3">
         <div className="flex flex-col gap-1">
           <h2
             id="offline-mode-off-title"
@@ -177,7 +231,10 @@ function TurnOffConfirmDialog(props: {
           >
             Turn off offline mode?
           </h2>
-          <p className="text-xs text-neutral-600 dark:text-neutral-400">
+          <p
+            id="offline-mode-off-text"
+            className="text-xs text-neutral-600 dark:text-neutral-400"
+          >
             The copy of the app stored on this device will be deleted, so
             you&apos;ll need an internet connection the next time you use this
             site. You can turn offline mode back on at any time while online.
@@ -187,14 +244,14 @@ function TurnOffConfirmDialog(props: {
           <button
             type="button"
             onClick={props.onCancel}
-            className="px-3 h-9 rounded-md text-sm font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
+            className="px-3 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800"
           >
             Cancel
           </button>
           <button
             type="button"
             onClick={props.onConfirm}
-            className="px-4 h-9 rounded-md text-sm font-medium bg-red-600 text-white hover:bg-red-700"
+            className="px-4 h-9 pointer-coarse:h-11 rounded-md text-sm font-medium bg-red-600 text-white hover:bg-red-700"
           >
             Turn off
           </button>

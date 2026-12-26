@@ -18,12 +18,17 @@
 import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import {
+  memo,
+  useEffect,
+  useRef,
   type CSSProperties,
   type MouseEvent,
   type KeyboardEvent,
 } from "react";
 
 import type { PageAnnotation } from "@/lib/annotations";
+import type { Edge } from "@/lib/insert-place";
+import { watchPageVisibility } from "@/lib/visible-pages";
 
 /** Page rotation is always a multiple of 90° and wraps at 360°. */
 export type Rotation = 0 | 90 | 180 | 270;
@@ -46,8 +51,8 @@ export type PageItem = {
   sourceLabel: string;
   /**
    * Rotation of the *content* within the page frame (CW, always a
-   * multiple of 90°). Combined with the source page's /Rotate for PDFs
-   * during export. `0` means the content is drawn upright relative to
+   * multiple of 90°), on top of the rotation a PDF page has of its own.
+   * `0` means the content is drawn upright relative to
    * the frame.
    */
   rotation: Rotation;
@@ -57,13 +62,24 @@ export type PageItem = {
    * content visually rotates along with the frame.
    */
   orientation: Orientation;
-  /** Upright (rotation=0) thumbnail as a data URL. Re-baked when preview zoom changes. */
+  /**
+   * Upright (rotation=0) thumbnail as a data URL, made by
+   * `usePageThumbnails`. Empty until it is ready.
+   */
   baseThumbnail: string;
-  /** Thumbnail already rotated to match `rotation`. Used directly for display. */
+  /** Thumbnail with rotation and edits. Used directly for display. */
   displayThumbnail: string;
+  /** Pixel width `baseThumbnail` was made for (see `usePageThumbnails`). */
+  thumbnailWidth: number;
+  /** The page itself could not be drawn. */
+  hasPreviewError?: boolean;
+  /** What `displayThumbnail` shows; absent = the page as it was loaded. */
+  baked?: { rotation: Rotation; annotations: PageAnnotation[] };
   /** Original content size (points for PDFs, px for images) at rotation 0. */
   width: number;
   height: number;
+  /** Paper size in points, if the page has one: PDF pages and blank pages. */
+  paper?: { width: number; height: number };
   /**
    * Uniform page margin in PDF points applied around the drawn content at
    * export time and previewed as CSS padding inside the card's frame. `0`
@@ -79,12 +95,22 @@ export type PageItem = {
   annotations: PageAnnotation[];
 };
 
+/** A line in the middle of the gap (`gap-4`) between two cards. */
+const DROP_MARK_PLACE: Record<Edge, string> = {
+  left: "inset-y-0 -left-2.5 w-1",
+  right: "inset-y-0 -right-2.5 w-1",
+  top: "inset-x-0 -top-2.5 h-1",
+  bottom: "inset-x-0 -bottom-2.5 h-1",
+};
+
 type Props = {
   page: PageItem;
   /** 0-based position of the page in the current order (for the label). */
   displayIndex: number;
   /** Whether this card is part of the current multi-select. */
   isSelected: boolean;
+  /** How many pages move along when this one is dragged. */
+  groupSize: number;
   /**
    * True when at least one page is selected: an empty checkmark is shown
    * on every card so unselected pages are easy to toggle.
@@ -111,6 +137,8 @@ type Props = {
    * shows where the stamped number will land.
    */
   pageNumberPreview: number | null;
+  /** Where files dragged over the grid would be inserted, if next to this card. */
+  dropEdge: Edge | null;
   /**
    * Fired on click on the card body (not on buttons). `shift` selects a
    * contiguous range from the anchor; a normal click toggles membership.
@@ -136,15 +164,21 @@ type Props = {
   onEdit: (id: string) => void;
 };
 
-export function SortablePage({
+/**
+ * `memo` because the React Compiler can't cache the cards one by one: without
+ * it every change to one page renders all of them.
+ */
+export const SortablePage = memo(function SortablePage({
   page,
   displayIndex,
   isSelected,
+  groupSize,
   selectionMode,
   frameAspectRatio,
   marginFractionX,
   marginFractionY,
   pageNumberPreview,
+  dropEdge,
   onSelect,
   onToggleSelect,
   onRotatePage,
@@ -160,12 +194,21 @@ export function SortablePage({
     transform,
     transition,
     isDragging,
-  } = useSortable({ id: page.id });
+    isSorting,
+    newIndex,
+    active,
+  } = useSortable({ id: page.id, data: { groupSize } });
+  // While pages move out of the way, show the numbers they are about to get.
+  // dnd-kit doesn't know them when several pages move together.
+  const isGroupMove = (active?.data.current?.groupSize ?? 1) > 1;
+  const hasNewPosition = isSorting && !isGroupMove && newIndex >= 0;
+  const position = (hasNewPosition ? newIndex : displayIndex) + 1;
+  const pageName = `page ${displayIndex + 1}`;
 
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
     transition,
-    opacity: isDragging ? 0.4 : 1,
+    zIndex: isDragging ? 10 : undefined,
   };
 
   // Click on the card body toggles selection (Shift+click = range from
@@ -175,35 +218,68 @@ export function SortablePage({
     onSelect(page.id, { shift: e.shiftKey });
   };
 
-  // Keyboard support for selection — Enter or Space on the focused card
-  // mirrors a plain click. dnd-kit also listens for these on its own handle
-  // to start keyboard reordering, but it doesn't stopPropagation so we can
-  // still piggy-back on the event for selection without breaking drag.
+  // Enter selects. Every other key goes to dnd-kit, which picks the page up
+  // with Space, moves it with the arrow keys and drops it with Space. As long as
+  // no page is picked up, left and right go to the page next to it: with Tab
+  // all the buttons of a card are in between.
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === "Enter" || e.key === " ") {
+    const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+    if (step && !isSorting && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      const all = [...document.querySelectorAll<HTMLElement>("[data-page-id]")];
+      const next = all[all.indexOf(e.currentTarget) + step];
+      if (!next) return;
+      e.preventDefault();
+      next.focus();
+      return;
+    }
+    if (e.key === "Enter" && !isDragging) {
+      e.preventDefault();
       onSelect(page.id, { shift: e.shiftKey });
+    } else {
+      listeners?.onKeyDown?.(e);
     }
   };
 
+  const cardRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  // Safari does not focus a button that is clicked. The page gets the focus
+  // then, because the keys for pages work only as long as it is on them.
+  const keepFocusHere = () => {
+    if (cardRef.current?.contains(document.activeElement)) return;
+    bodyRef.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => watchPageVisibility(cardRef.current!, page.id), [page.id]);
+
   return (
     <div
-      ref={setNodeRef}
+      ref={(element) => {
+        cardRef.current = element;
+        setNodeRef(element);
+      }}
       style={style}
+      onClickCapture={keepFocusHere}
+      data-moving={isDragging || undefined}
       className={[
-        "group relative rounded-xl bg-white dark:bg-neutral-900 border shadow-sm hover:shadow-md transition-shadow select-none",
+        "group relative rounded-xl bg-white dark:bg-neutral-900 border transition-shadow select-none",
+        isDragging ? "shadow-2xl" : "shadow-sm hover:shadow-md",
         isSelected
           ? "border-blue-500 ring-2 ring-blue-400/40 dark:border-blue-400 dark:ring-blue-500/40"
           : "border-neutral-200 dark:border-neutral-800",
       ].join(" ")}
-      aria-selected={isSelected}
     >
       <div
+        ref={bodyRef}
         {...attributes}
         {...listeners}
         onClick={handleClick}
         onKeyDown={handleKeyDown}
-        className="cursor-grab active:cursor-grabbing p-3"
+        aria-pressed={isSelected}
+        data-page-id={page.id}
+        className="cursor-grab active:cursor-grabbing p-3 rounded-xl [-webkit-touch-callout:none] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-blue-600 dark:focus-visible:outline-blue-400"
         aria-label={`Page ${displayIndex + 1}, drag to reorder, click to toggle selection`}
+        // The label replaces everything inside, so what matters is added here.
+        aria-describedby={`${page.id}-state ${page.id}-source ${attributes["aria-describedby"]}`}
       >
         {/*
           The frame is the export page (A4/A3/A5 + orientation). Content
@@ -222,9 +298,12 @@ export function SortablePage({
             centered inside the smaller box so the preview matches the
             exported layout exactly: content shrinks, stays centered,
             and the margin is identical on every edge.
+
+            Presses go to the frame: a browser drops a click when what was
+            pressed is replaced, here the placeholder by the thumbnail.
           */}
           <div
-            className="absolute"
+            className="absolute pointer-events-none"
             style={{
               top: `${marginFractionY * 100}%`,
               bottom: `${marginFractionY * 100}%`,
@@ -232,13 +311,22 @@ export function SortablePage({
               right: `${marginFractionX * 100}%`,
             }}
           >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={page.displayThumbnail}
-              alt={`Preview of ${page.sourceLabel}`}
-              draggable={false}
-              className="h-full w-full object-contain"
-            />
+            {page.displayThumbnail ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={page.displayThumbnail}
+                alt={`Preview of ${page.sourceLabel}`}
+                draggable={false}
+                decoding="async"
+                className="h-full w-full object-contain"
+              />
+            ) : page.hasPreviewError ? (
+              <p className="flex h-full items-center justify-center p-2 text-center text-xs text-neutral-600">
+                This page can&apos;t be shown. It may be damaged.
+              </p>
+            ) : (
+              <div className="h-full w-full bg-neutral-200 motion-safe:animate-pulse" />
+            )}
           </div>
           {/* Export-option preview of the stamped page number. Sized for
               legibility rather than strict WYSIWYG (10pt on A4 would be
@@ -257,9 +345,11 @@ export function SortablePage({
         <div className="mt-2 flex flex-col gap-0.5 text-xs text-neutral-500 dark:text-neutral-400">
           <div className="flex items-center justify-between">
             <span className="font-medium text-neutral-700 dark:text-neutral-200">
-              Page {displayIndex + 1}
+              {isDragging && isGroupMove
+                ? `${groupSize} pages`
+                : `Page ${position}`}
             </span>
-            <span className="flex items-center gap-1.5">
+            <span id={`${page.id}-state`} className="flex items-center gap-1.5">
               {page.annotations.length > 0 && (
                 <span className="text-[11px] font-medium text-blue-600 dark:text-blue-400">
                   Edited
@@ -270,11 +360,27 @@ export function SortablePage({
               )}
             </span>
           </div>
-          <div className="truncate" title={page.sourceLabel}>
+          <div
+            id={`${page.id}-source`}
+            className="truncate"
+            title={page.sourceLabel}
+          >
             {page.sourceLabel}
           </div>
         </div>
       </div>
+
+      {/* Always visible: signing is what many people come for. */}
+      <button
+        type="button"
+        onClick={() => onEdit(page.id)}
+        aria-label={`Edit or sign ${pageName}`}
+        className="mx-3 mb-3 h-8 pointer-coarse:h-11 w-[calc(100%-1.5rem)] rounded-md border border-neutral-200 dark:border-neutral-700 text-xs font-medium text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 inline-flex items-center justify-center gap-1.5"
+        title="Add text, draw, sign or cover something on this page"
+      >
+        <PencilIcon />
+        Edit or sign
+      </button>
 
       {/*
         Hover / focus action buttons. Each one stops pointer + click
@@ -282,27 +388,12 @@ export function SortablePage({
         and can't fall through to the card's own `onClick` (which would
         flip the selection).
 
-        Touch devices have no hover, so coarse pointers always show the
-        edit pencil (`pointer-coarse:opacity-100` on the row) but hide the
-        other per-card buttons (`pointer-coarse:hidden`) — five icons
-        don't fit a narrow mobile card, and rotate / duplicate / delete
-        all have selection-banner equivalents. The pencil is the only
-        action without one.
+        Touch devices have no hover and narrow cards, so they don't get
+        these. The selection banner offers the same.
       */}
-      <div className="absolute top-2 right-2 left-11 flex flex-wrap justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100 transition-opacity pointer-events-none [&>button]:pointer-events-auto">
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onEdit(page.id);
-          }}
-          onPointerDown={(e) => e.stopPropagation()}
-          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm"
-          aria-label="Edit page content"
-          title="Edit this page — add text, draw or sign, whiteout"
-        >
-          <PencilIcon />
-        </button>
+      <div
+        className={`absolute top-2 right-2 left-11 flex flex-wrap justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:hidden transition-opacity pointer-events-none [&>button]:pointer-events-auto ${isDragging ? "invisible" : ""}`}
+      >
         <button
           type="button"
           onClick={(e) => {
@@ -310,8 +401,8 @@ export function SortablePage({
             onRotatePage(page.id);
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm pointer-coarse:hidden"
-          aria-label="Rotate page"
+          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm"
+          aria-label={`Rotate ${pageName}`}
           title="Rotate the whole page 90° left (flips orientation)"
         >
           <RotateLeftIcon />
@@ -323,8 +414,8 @@ export function SortablePage({
             onRotateContent(page.id);
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm pointer-coarse:hidden"
-          aria-label="Rotate content within page"
+          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm"
+          aria-label={`Rotate content within ${pageName}`}
           title="Rotate only the content 90° left (page orientation preserved)"
         >
           <RotateContentIcon />
@@ -336,8 +427,8 @@ export function SortablePage({
             onDuplicate(page.id);
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm pointer-coarse:hidden"
-          aria-label="Duplicate page"
+          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 flex items-center justify-center shadow-sm"
+          aria-label={`Duplicate ${pageName}`}
           title="Duplicate this page"
         >
           <DuplicateIcon />
@@ -349,8 +440,8 @@ export function SortablePage({
             onDelete(page.id);
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center shadow-sm pointer-coarse:hidden"
-          aria-label="Delete page"
+          className="h-8 w-8 rounded-md bg-white/95 dark:bg-neutral-800/95 border border-neutral-200 dark:border-neutral-700 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 flex items-center justify-center shadow-sm"
+          aria-label={`Delete ${pageName}`}
           title="Remove this page"
         >
           <TrashIcon />
@@ -365,15 +456,24 @@ export function SortablePage({
       */}
       <SelectionCheckmark
         isSelected={isSelected}
+        pageName={pageName}
         visible={isSelected || selectionMode}
         onToggle={() => onToggleSelect(page.id)}
       />
+      {dropEdge && (
+        <div
+          aria-hidden
+          data-testid="drop-mark"
+          className={`pointer-events-none absolute rounded-full bg-blue-600 dark:bg-blue-400 forced-colors:bg-[Highlight] ${DROP_MARK_PLACE[dropEdge]}`}
+        />
+      )}
     </div>
   );
-}
+});
 
 function SelectionCheckmark(props: {
   isSelected: boolean;
+  pageName: string;
   /** Always-visible flag. Hover visibility is added via classes below. */
   visible: boolean;
   onToggle: () => void;
@@ -386,13 +486,16 @@ function SelectionCheckmark(props: {
         props.onToggle();
       }}
       onPointerDown={(e) => e.stopPropagation()}
-      aria-label={props.isSelected ? "Deselect page" : "Select page"}
+      aria-label={`${props.isSelected ? "Deselect" : "Select"} ${props.pageName}`}
       aria-pressed={props.isSelected}
+      // Enter on the page does the same, one stop less for Tab.
+      tabIndex={-1}
       className={[
-        "absolute top-2 left-2 h-6 w-6 rounded-full flex items-center justify-center transition-opacity",
+        // The invisible frame makes it large enough for a finger.
+        "absolute top-2 left-2 h-6 w-6 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded-full border-2 flex items-center justify-center transition-opacity",
         props.isSelected
-          ? "bg-blue-600 text-white shadow"
-          : "bg-white/95 dark:bg-neutral-800/95 border border-neutral-300 dark:border-neutral-600 text-transparent hover:border-blue-500 hover:text-blue-500 shadow-sm",
+          ? "bg-blue-600 border-blue-600 text-white shadow"
+          : "bg-white/95 dark:bg-neutral-800/95 border-neutral-500 dark:border-neutral-400 text-transparent hover:border-blue-500 hover:text-blue-500 shadow-sm",
         props.visible
           ? "opacity-100"
           : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 pointer-coarse:opacity-100",
@@ -408,6 +511,8 @@ function SelectionCheckmark(props: {
         strokeLinecap="round"
         strokeLinejoin="round"
         aria-hidden
+        // The system's colours would make the transparent tick visible.
+        className={props.isSelected ? "" : "forced-colors:hidden"}
       >
         <polyline points="20 6 9 17 4 12" />
       </svg>

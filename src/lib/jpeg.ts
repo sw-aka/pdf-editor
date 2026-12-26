@@ -117,11 +117,28 @@ function jfifWithoutThumbnail(segment: Uint8Array): Uint8Array {
  * Return a copy of a JPEG without its metadata, pixels untouched. Data after
  * the end of the image (motion-photo videos, extra pictures) goes too.
  * Returns `null` if the file isn't a complete, well-formed JPEG; callers
- * should re-encode it instead of embedding the original.
+ * should re-encode it instead of embedding the original. With `allowsCutOff`,
+ * the end of the pixels may be missing, as after a broken download, and bytes
+ * among them may be damaged.
  */
-export function stripJpegMetadata(bytes: Uint8Array): Uint8Array | null {
+export function stripJpegMetadata(
+  bytes: Uint8Array,
+  { allowsCutOff = false } = {}
+): Uint8Array | null {
   if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
   const kept: Uint8Array[] = [bytes.subarray(0, 2)];
+  const joined = () => {
+    const out = new Uint8Array(kept.reduce((n, part) => n + part.length, 0));
+    let at = 0;
+    for (const part of kept) {
+      out.set(part, at);
+      at += part.length;
+    }
+    return out;
+  };
+  let hasPixels = false;
+  /** What is left if the file ends here. */
+  const cutOff = () => (allowsCutOff && hasPixels ? joined() : null);
   let offset = 2;
   while (offset + 1 < bytes.length) {
     if (bytes[offset] !== 0xff) return null;
@@ -132,28 +149,26 @@ export function stripJpegMetadata(bytes: Uint8Array): Uint8Array | null {
     }
     if (marker === 0xd9) {
       kept.push(bytes.subarray(offset, offset + 2));
-      const out = new Uint8Array(kept.reduce((n, part) => n + part.length, 0));
-      let at = 0;
-      for (const part of kept) {
-        out.set(part, at);
-        at += part.length;
-      }
-      return out;
+      return joined();
     }
-    if (offset + 4 > bytes.length) return null;
+    if (offset + 4 > bytes.length) return cutOff();
     const length = (bytes[offset + 2] << 8) | bytes[offset + 3];
     let end = offset + 2 + length;
-    if (length < 2 || end > bytes.length) return null;
+    if (length < 2) return null;
+    if (end > bytes.length) return cutOff();
     if (marker === 0xda) {
       // Compressed pixels follow the scan header, up to the next real
       // marker. Inside them 0xFF is always followed by 0x00 or a restart.
+      hasPixels = true;
       while (end + 1 < bytes.length) {
         const next = bytes[end + 1];
         if (bytes[end] === 0xff && next !== 0 && !(next >= 0xd0 && next <= 0xd7)) {
-          break;
+          // A damaged byte among the pixels: viewers go on after it.
+          if (!allowsCutOff || next >= 0xc0) break;
         }
         end += 1;
       }
+      if (end + 1 === bytes.length) end += 1; // cut off
     }
     if (isEssentialSegment(bytes, marker, offset + 4)) {
       kept.push(
@@ -164,5 +179,5 @@ export function stripJpegMetadata(bytes: Uint8Array): Uint8Array | null {
     }
     offset = end;
   }
-  return null;
+  return cutOff();
 }

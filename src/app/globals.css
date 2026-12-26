@@ -20,6 +20,15 @@
   }
 }
 
+/*
+ * Helvetica or Arial for text on pages, only if the device really has it. The
+ * plain names don't tell: Android shows Roboto for both, with other widths.
+ */
+@font-face {
+  font-family: "Page Text";
+  src: local("Helvetica"), local("Arial"), local("Liberation Sans");
+}
+
 html,
 body {
   height: 100%;
@@ -33,4 +42,105 @@ body {
      Fixed fullscreen overlays don't inherit this — they pad themselves. */
   padding: env(safe-area-inset-top) env(safe-area-inset-right)
     env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+
+/* Tapping Undo quickly must not count as a double tap, which zooms in. */
+@layer base {
+  button,
+  label {
+    touch-action: manipulation;
+  }
+
+  /* Tailwind's half-transparent text has too little contrast (3.4:1). */
+  ::placeholder {
+    color: var(--color-neutral-500);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    ::placeholder {
+      color: var(--color-neutral-400);
+    }
+  }
+}
+
+/* In the apps, pages would otherwise scroll behind the clock and the notch. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0 0 auto;
+  z-index: 40; /* above the selection row, below dialogs */
+  height: env(safe-area-inset-top);
+  background: var(--background);
+}
+
+/*
+ * Pulling the page down reloads it on phones, and Safari on iPhone does not
+ * ask before that throws the open document away.
+ */
+html:has([data-page-id]),
+body:has([data-page-id]) /* what Chrome before 140 looks at */ {
+  overscroll-behavior-y: none;
+}
+
+/* A finger on a dialog must not move the pages behind it. */
+@media (pointer: coarse) {
+  html:has([aria-modal="true"]) {
+    overflow: hidden;
+  }
+}
+
+/* People who ask their device for less motion. Spinners keep turning. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/*
+ * The browser scrolls to what Tab reaches. It must not end up below the row
+ * with the page count, or on phones below the actions for selected pages.
+ */
+html {
+  scroll-padding: calc(4rem + env(safe-area-inset-top)) 0
+    calc(5rem + env(safe-area-inset-bottom));
+}
+
+/* These cut off an outline drawn around the button. */
+:is(.overflow-hidden, .overflow-y-hidden) > button:focus-visible {
+  outline: 2px solid currentcolor;
+  outline-offset: -4px;
+}
+
+/* High contrast mode replaces the colours that show what is switched on. */
+@media (forced-colors: active) {
+  button[aria-pressed="true"],
+  [role="switch"][aria-checked="true"] {
+    forced-color-adjust: none;
+    background-color: Highlight;
+    color: HighlightText;
+  }
+
+  [role="switch"]:not(:focus-visible) {
+    outline: 1px solid ButtonText;
+  }
+
+  [role="switch"] > span {
+    background-color: ButtonText;
+  }
+
+  [role="switch"][aria-checked="true"] > span {
+    background-color: HighlightText;
+  }
+}
+
+/*
+ * html2canvas (see `src/lib/convert.ts`) finds the baseline of a font with
+ * this tiny picture next to a word, in this document. Tailwind makes pictures
+ * blocks, which would push all text of converted files down by half a line.
+ */
+img[src^="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP"] {
+  display: inline;
 }

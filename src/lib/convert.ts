@@ -8,12 +8,14 @@
  * are dynamically imported so they stay out of the initial bundle.
  *
  * Approach:
- *   1. Produce an HTML string from the source (`mammoth` for .docx, a simple
- *      escaped-text wrap for .txt/.md).
- *   2. Mount that HTML into a hidden off-screen container sized like A4 at
- *      96 DPI (794 × 1123 CSS px). Padding gives a sensible 1-inch margin.
- *   3. Paginate by screenshotting successive vertical slices of the
- *      container with `html2canvas`. Each slice becomes one PDF page.
+ *   1. Produce an HTML string from the source (`mammoth` for .docx, one
+ *      escaped paragraph per line for .txt/.md).
+ *   2. Mount that HTML into a hidden off-screen frame as wide as A4 at
+ *      96 DPI (794 CSS px), as one long column.
+ *   3. Measure lines, pictures and table rows, and cut the column between
+ *      them into slices that fit an A4 page (`page-slices.ts`).
+ *   4. Rasterize each slice with `html2canvas` and draw it on a white A4
+ *      canvas inside the page margins.
  *
  * The output page size is returned in **PDF points** (A4 = 595 × 842) so
  * that the existing image-source export pipeline in `PdfEditor.tsx` creates
@@ -21,7 +23,11 @@
  * resolution for crisp text.
  */
 
-import { sanitizeDocumentHtml } from "./sanitize-html";
+import { scaleWithinLimit, takeDataUrl } from "./canvas";
+import { pageSlices, type Span } from "./page-slices";
+import { PAGE_BREAK_CLASS, sanitizeDocumentHtml } from "./sanitize-html";
+import { decodeText } from "./text-file";
+import { unpackedXmlSize } from "./zip";
 
 /** A4 CSS-pixel dimensions at 96 DPI — the size of our hidden render surface. */
 const A4_CSS_WIDTH_PX = 794;
@@ -42,12 +48,27 @@ const CONVERSION_CSP =
 /** ~1-inch page margin, in CSS pixels at 96 DPI. */
 const PAGE_PADDING_PX = 64;
 
+/** Room for content between the top and bottom margins of a page. */
+const CONTENT_HEIGHT_PX = A4_CSS_HEIGHT_PX - 2 * PAGE_PADDING_PX;
+
 /**
  * Device-pixel scale factor for html2canvas. 2× keeps text crisp when the
  * PDF is viewed at 100% on a high-DPI display without ballooning memory for
  * long documents.
  */
 const RENDER_SCALE = 2;
+
+/** Every page is drawn on its own, which takes about a second on phones. */
+const MAX_PAGES = 2000;
+/**
+ * Characters of HTML or XML. Laying out more would freeze the tab, and a small
+ * hostile Word file can unpack to gigabytes.
+ */
+const MAX_CHARACTERS = 50e6;
+
+const refuseLong = () => {
+  throw new Error("it would fill more than 2,000 pages, which is more than this app can convert");
+};
 
 /**
  * One rendered page worth of image data, sized in PDF points. The caller
@@ -67,8 +88,8 @@ export type RenderedPage = {
 // ---------------------------------------------------------------------------
 
 /**
- * Mount `html` in a hidden A4-sized container and rasterize it into one PNG
- * per A4-height slice.
+ * Lay out `html` in a hidden frame as wide as A4 and rasterize it into one
+ * PNG per page.
  *
  * The HTML comes from an untrusted file, so it is parsed inertly and
  * sanitized first (see `sanitize-html.ts`), and the document it is written
@@ -87,15 +108,15 @@ export type RenderedPage = {
  * iframe the default UA stylesheet is the only style that applies, so our
  * explicit container styles win.
  *
- * Pagination is pixel-based: we simply screenshot successive vertical
- * windows of the container. That can cut through a line of text at a page
- * boundary, which is acceptable for a client-side "good enough" preview
- * converter but worth calling out to callers.
+ * html2canvas always copies and draws the whole document, however small the
+ * area asked for. So for each page only the blocks on it stay in the frame;
+ * otherwise the time would grow with the square of the page count.
  */
 async function paginateHtml(
   untrustedHtml: string,
   css: string
 ): Promise<RenderedPage[]> {
+  if (untrustedHtml.length > MAX_CHARACTERS) refuseLong();
   const html = sanitizeDocumentHtml(untrustedHtml);
 
   // Dynamically import html2canvas — it pulls in a large parser and must
@@ -161,6 +182,8 @@ async function paginateHtml(
         word-wrap: break-word;
         overflow-wrap: anywhere;
       }
+      img { max-height: ${CONTENT_HEIGHT_PX}px; }
+      .${PAGE_BREAK_CLASS} { display: block; }
       ${css}
     </style>
   </head>
@@ -168,40 +191,58 @@ async function paginateHtml(
 </html>`);
     iframeDoc.close();
 
-    // Wait a frame so layout settles. Without this, `scrollHeight` can read
-    // 0 for documents that embed images (mammoth inlines them as data URLs).
-    await new Promise<void>((resolve) =>
-      requestAnimationFrame(() => resolve())
-    );
-
     const body = iframeDoc.body;
-    const totalHeight = Math.max(body.scrollHeight, A4_CSS_HEIGHT_PX);
-    const pageCount = Math.ceil(totalHeight / A4_CSS_HEIGHT_PX);
 
-    // Grow the iframe so everything is painted before html2canvas runs.
-    iframe.style.height = `${totalHeight}px`;
+    // Pictures have no height until they are loaded. Not `decode()`: hidden
+    // tabs may put that off until they are shown.
+    await Promise.all(
+      Array.from(iframeDoc.images, (img) =>
+        img.complete
+          ? undefined
+          : new Promise((resolve) => (img.onload = img.onerror = resolve))
+      )
+    );
+    const { blocks, boxes, breaks } = measureContent(body);
+    const slices = pageSlices(boxes, breaks, PAGE_PADDING_PX, CONTENT_HEIGHT_PX);
+    if (slices.length > MAX_PAGES) refuseLong();
 
     const results: RenderedPage[] = [];
-    for (let i = 0; i < pageCount; i++) {
-      const y = i * A4_CSS_HEIGHT_PX;
-      // `height` clips the rendered area to one A4 slice. html2canvas honors
-      // both `y` and `height` when producing the output canvas.
-      const canvas = await html2canvas(body, {
-        x: 0,
-        y,
-        width: A4_CSS_WIDTH_PX,
-        height: A4_CSS_HEIGHT_PX,
-        windowWidth: A4_CSS_WIDTH_PX,
-        windowHeight: totalHeight,
-        scale: RENDER_SCALE,
-        backgroundColor: "#ffffff",
-        logging: false,
-      });
+    for (const { top, bottom } of slices) {
+      const canvas = document.createElement("canvas");
+      canvas.width = A4_CSS_WIDTH_PX * RENDER_SCALE;
+      canvas.height = A4_CSS_HEIGHT_PX * RENDER_SCALE;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Could not create 2D canvas context");
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      const own = blocks.filter((b) => b.top < bottom && b.bottom > top);
+      // Nothing to draw between two page breaks.
+      if (own.length > 0 && bottom > top) {
+        body.replaceChildren(...own.map((b) => b.element));
+        // Without the blocks before it, the content has moved up.
+        const moved = own[0].element.getBoundingClientRect().top - own[0].top;
+        const content = await html2canvas(body, {
+          x: 0,
+          y: top + moved,
+          width: A4_CSS_WIDTH_PX,
+          height: bottom - top,
+          windowWidth: A4_CSS_WIDTH_PX,
+          windowHeight: A4_CSS_HEIGHT_PX,
+          scale: RENDER_SCALE,
+          backgroundColor: "#ffffff",
+          logging: false,
+        });
+        ctx.drawImage(content, 0, PAGE_PADDING_PX * RENDER_SCALE);
+        // Safari frees canvas memory late unless the canvas is emptied.
+        content.width = content.height = 0;
+      }
 
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob(resolve, "image/png")
       );
       if (!blob) throw new Error("Failed to encode converted page as PNG");
+      canvas.width = canvas.height = 0;
       const bytes = new Uint8Array(await blob.arrayBuffer());
 
       results.push({
@@ -218,9 +259,83 @@ async function paginateHtml(
   }
 }
 
+/**
+ * Positions of everything in the laid-out `body`: its top-level blocks, the
+ * boxes that must not be cut in half, and the page breaks from the file.
+ */
+function measureContent(body: HTMLElement): {
+  blocks: (Span & { element: Element })[];
+  boxes: Span[];
+  breaks: number[];
+} {
+  const doc = body.ownerDocument;
+  // Text directly in the body has no element to measure or move.
+  for (const node of Array.from(body.childNodes)) {
+    if (node.nodeType !== Node.TEXT_NODE) continue;
+    const wrapper = doc.createElement("span");
+    node.replaceWith(wrapper);
+    wrapper.append(node);
+  }
+  // A `br` takes up a line of its own; an empty block has no height.
+  for (const br of body.querySelectorAll(`br.${PAGE_BREAK_CLASS}`)) {
+    const marker = doc.createElement("span");
+    marker.className = PAGE_BREAK_CLASS;
+    br.replaceWith(marker);
+  }
+
+  const boxes: Span[] = [];
+  const add = ({ top, bottom }: DOMRect) => boxes.push({ top, bottom });
+  const texts = doc.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+  const range = doc.createRange();
+  while (texts.nextNode()) {
+    if (!texts.currentNode.nodeValue?.trim()) continue;
+    range.selectNodeContents(texts.currentNode);
+    // One rectangle per line.
+    Array.from(range.getClientRects()).forEach(add);
+  }
+  for (const el of body.querySelectorAll("img, tr, hr")) {
+    add(el.getBoundingClientRect());
+  }
+
+  return {
+    blocks: Array.from(body.children, (element) => {
+      const { top, bottom } = element.getBoundingClientRect();
+      return { element, top, bottom };
+    }),
+    boxes,
+    // A break inside a table would tear its row apart.
+    breaks: Array.from(body.querySelectorAll(`.${PAGE_BREAK_CLASS}`))
+      .filter((el) => !el.closest("table"))
+      .map((el) => el.getBoundingClientRect().top),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Converters
 // ---------------------------------------------------------------------------
+
+/** Read `file`, refusing one without any content. */
+async function readBytes(file: File): Promise<Uint8Array<ArrayBuffer>> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.length === 0) throw new Error("the file is empty");
+  return bytes;
+}
+
+/**
+ * Old `.doc` files and password-protected `.docx` files share a container
+ * format that mammoth can't read. Explain which one it is.
+ */
+function refuseOldContainer(bytes: Uint8Array): void {
+  if (![0xd0, 0xcf, 0x11, 0xe0].every((byte, i) => bytes[i] === byte)) return;
+  const isProtected = new TextDecoder("utf-16le")
+    .decode(bytes)
+    .includes("EncryptedPackage");
+  throw new Error(
+    isProtected
+      ? "this Word file is password-protected. Remove the password in Word, save it and add it again"
+      : "this is an old .doc file. Open it in Word and save it as .docx first"
+  );
+}
 
 /**
  * Convert a `.docx` file to one rendered PNG per A4 page.
@@ -231,12 +346,21 @@ async function paginateHtml(
  * images as data URLs), which html2canvas can then rasterize faithfully.
  */
 export async function renderDocxToPages(file: File): Promise<RenderedPage[]> {
+  const bytes = await readBytes(file);
+  refuseOldContainer(bytes);
+  if (unpackedXmlSize(bytes) > MAX_CHARACTERS) refuseLong();
+
   // The browser bundle is UMD (`module.exports = mammoth`). Webpack's
   // esModuleInterop wraps it so the module object *is* the mammoth API,
   // but depending on bundler settings it might instead arrive as
   // `{ default: mammoth }`. Accept both shapes.
   const mod = await import("mammoth/mammoth.browser");
-  type MammothApi = typeof mod;
+  type MammothApi = {
+    convertToHtml: (
+      input: { arrayBuffer: ArrayBuffer },
+      options: { styleMap: string[] }
+    ) => Promise<{ value: string }>;
+  };
   const mammoth: MammothApi =
     "convertToHtml" in mod
       ? mod
@@ -245,9 +369,20 @@ export async function renderDocxToPages(file: File): Promise<RenderedPage[]> {
     throw new Error("mammoth failed to load — convertToHtml is unavailable");
   }
 
-  const arrayBuffer = await file.arrayBuffer();
-  const result = await mammoth.convertToHtml({ arrayBuffer });
-  const html = result.value;
+  let html: string;
+  try {
+    const result = await mammoth.convertToHtml(
+      { arrayBuffer: bytes.buffer },
+      // Not `hr`: that would end the paragraph the break is in.
+      { styleMap: [`br[type='page'] => br.${PAGE_BREAK_CLASS}:fresh`] }
+    );
+    html = result.value;
+  } catch (cause) {
+    throw new Error(
+      "this Word file is damaged or not a real .docx. Open it in Word and save it as .docx again",
+      { cause }
+    );
+  }
 
   // Baseline styles that approximate Word's defaults: headings bold and spaced, paragraphs
   // separated, images constrained to page width.
@@ -277,9 +412,12 @@ export async function renderDocxToPages(file: File): Promise<RenderedPage[]> {
  * first-class extension but without markdown parsing — the content is
  * rendered as pre-formatted text so whitespace / code / indentation are
  * preserved, which is what users usually want for quick conversions.
+ *
+ * Every line is its own paragraph with its own direction, so Arabic and
+ * Hebrew run from right to left.
  */
 export async function renderTextToPages(file: File): Promise<RenderedPage[]> {
-  const text = await file.text();
+  const text = decodeText(await readBytes(file));
   const escaped = text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -293,7 +431,12 @@ export async function renderTextToPages(file: File): Promise<RenderedPage[]> {
         word-break: break-word;
       }
   `;
-  return paginateHtml(`<div>${escaped || "(Empty file)"}</div>`, css);
+  const html = escaped
+    .split(/\r\n|\r|\n/)
+    // The line feed gives empty lines their height.
+    .map((line) => `<div dir="auto">${line}\n</div>`)
+    .join("");
+  return paginateHtml(html, css);
 }
 
 // ---------------------------------------------------------------------------
@@ -312,9 +455,10 @@ export function makeBlankThumbnail(
   targetWidthPx = 240
 ): string {
   const canvas = document.createElement("canvas");
-  const aspect = widthPt / heightPt;
-  canvas.width = targetWidthPx;
-  canvas.height = Math.round(targetWidthPx / aspect);
+  const height = (targetWidthPx * heightPt) / widthPt;
+  const scale = scaleWithinLimit(targetWidthPx, height);
+  canvas.width = Math.max(1, Math.floor(targetWidthPx * scale));
+  canvas.height = Math.max(1, Math.floor(height * scale));
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("Could not create 2D canvas context");
   ctx.fillStyle = "#ffffff";
@@ -323,5 +467,5 @@ export function makeBlankThumbnail(
   ctx.strokeStyle = "#e5e7eb";
   ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, canvas.width - 2, canvas.height - 2);
-  return canvas.toDataURL("image/png");
+  return takeDataUrl(canvas);
 }

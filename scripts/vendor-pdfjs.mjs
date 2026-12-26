@@ -10,6 +10,10 @@
  * The version is part of the path because pdf.js rejects a worker of any
  * other version: an offline-mode cache holding an older deploy must never
  * pair its pdf.js with a newer worker.
+ *
+ * The folder of the version before is kept for one more upgrade: a tab opened
+ * before the deploy still loads character maps and decoders from it, and pdf.js
+ * would leave out text and scans without them.
  */
 import { cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -24,8 +28,15 @@ const { version } = JSON.parse(
 );
 const dir = `pdfjs-${version}`;
 
+const LIST = join(ROOT, "src", "lib", "pdfjs-assets.json");
+const listed = JSON.parse(await readFile(LIST, "utf8"));
+// Running it twice for one version must not lose the one before.
+const previous = listed.version === version ? listed.previous : listed.version;
+
 for (const name of await readdir(PUBLIC)) {
-  if (name.startsWith("pdfjs-")) await rm(join(PUBLIC, name), { recursive: true });
+  if (name.startsWith("pdfjs-") && name !== `pdfjs-${previous}`) {
+    await rm(join(PUBLIC, name), { recursive: true });
+  }
 }
 await mkdir(join(PUBLIC, dir, "wasm"), { recursive: true });
 
@@ -51,7 +62,7 @@ for (const sub of ["", "wasm", "cmaps"]) {
   }
 }
 await writeFile(
-  join(ROOT, "src", "lib", "pdfjs-assets.json"),
-  JSON.stringify({ version, files: files.sort() }, null, 2) + "\n"
+  LIST,
+  JSON.stringify({ version, previous, files: files.sort() }, null, 2) + "\n"
 );
 console.log(`vendored pdf.js ${version}: ${files.length} files`);

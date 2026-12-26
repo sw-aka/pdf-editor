@@ -17,6 +17,8 @@
 
 import type * as PdfLib from "@cantoo/pdf-lib";
 
+import { limitPdfLib } from "./pdf-limits";
+import { nextTask } from "./next-task";
 import { pdfKitForm } from "./pdfkit-password";
 
 type PdfLibModule = typeof PdfLib;
@@ -129,18 +131,49 @@ export async function tryPasswordForms<T>(
   throw lastError;
 }
 
+/** What pdf-lib makes of a file's protection. */
+type CryptoFactory = {
+  /** The file's settings. */
+  dict: PdfLib.PDFDict;
+  encryptionKey: Uint8Array;
+  encryptMetadata: boolean;
+  /** How strings and streams are encrypted, if the file says so. */
+  strf?: PdfLib.PDFName;
+  stmf?: PdfLib.PDFName;
+  createCipherTransform(
+    objectNumber: number,
+    generationNumber: number
+  ): { decryptBytes(data: Uint8Array): Uint8Array };
+  /** The user password that `password` stands for, if it is the owner's. */
+  decodeUserPassword(
+    password: Uint8Array,
+    O: Uint8Array,
+    revision: number,
+    keyLength: number
+  ): Uint8Array;
+  /** The key of older files, or null if it is not the user password. */
+  prepareKeyData(
+    fileId: Uint8Array,
+    password: Uint8Array,
+    O: Uint8Array,
+    U: Uint8Array,
+    flags: number,
+    revision: number,
+    keyLength: number,
+    encryptMetadata: boolean
+  ): Uint8Array | null;
+  /** The key of AES-256 files, or null if neither password fits. */
+  createEncryptionKey20(
+    revision: number,
+    password: Uint8Array,
+    ...entries: Uint8Array[]
+  ): Uint8Array | null;
+};
+
 /** The part of pdf-lib's parser that `parseString` below relies on. */
 type DecryptingParser = {
   context: PdfLib.PDFContext;
-  cryptoFactory?: {
-    /** How strings and streams are encrypted, if the file says so. */
-    strf?: PdfLib.PDFName;
-    stmf?: PdfLib.PDFName;
-    createCipherTransform(
-      objectNumber: number,
-      generationNumber: number
-    ): { decryptBytes(data: Uint8Array): Uint8Array };
-  };
+  cryptoFactory?: CryptoFactory;
 };
 
 /** The bytes a PDF string stands for, with its escapes resolved. */
@@ -166,6 +199,9 @@ const patchedParsers = new WeakSet<object>();
  */
 const mixedProtection = new WeakSet<PdfLib.PDFContext>();
 
+/** The protection each file had, which pdf-lib forgets once it has read it. */
+const protectionOf = new WeakMap<PdfLib.PDFContext, CryptoFactory>();
+
 /** Make pdf-lib keep decrypted strings as hex, which needs no escaping. */
 function keepDecryptedStringsIntact(pdfLib: PdfLibModule) {
   const parser = pdfLib.PDFObjectParser.prototype as unknown as {
@@ -177,14 +213,14 @@ function keepDecryptedStringsIntact(pdfLib: PdfLibModule) {
   };
   if (patchedParsers.has(parser)) return;
   patchedParsers.add(parser);
-  const noteMixedProtection = ({ context, cryptoFactory }: DecryptingParser) => {
-    if (cryptoFactory && cryptoFactory.strf !== cryptoFactory.stmf) {
-      mixedProtection.add(context);
-    }
+  const noteProtection = ({ context, cryptoFactory }: DecryptingParser) => {
+    if (!cryptoFactory) return;
+    protectionOf.set(context, cryptoFactory);
+    if (cryptoFactory.strf !== cryptoFactory.stmf) mixedProtection.add(context);
   };
   const parseDictOrStream = parser.parseDictOrStream;
   parser.parseDictOrStream = function (ref) {
-    noteMixedProtection(this);
+    noteProtection(this);
     return parseDictOrStream.call(this, ref);
   };
   const parsePlain = parser.parseString;
@@ -192,7 +228,7 @@ function keepDecryptedStringsIntact(pdfLib: PdfLibModule) {
     // Without a ref, pdf-lib returns the string exactly as it is in the file.
     const value = parsePlain.call(this);
     if (!this.cryptoFactory || !ref) return value;
-    noteMixedProtection(this);
+    noteProtection(this);
     const cipher = this.cryptoFactory.createCipherTransform(
       ref.objectNumber,
       ref.generationNumber
@@ -225,16 +261,79 @@ function removeOldFileTables(pdfLib: PdfLibModule, context: PdfLib.PDFContext) {
   }
 }
 
+/** Printing (also finely), changing, copying, notes, forms, moving pages. */
+const RESTRICTIONS = 0b1101_0011_1100;
+/** The first version of PDF passwords knew only four of them. */
+const RESTRICTIONS_R2 = 0b0000_0011_1100;
+
+/** Whether the file's owner forbids something, and `password` isn't theirs. */
+async function isRestricted(
+  pdfLib: PdfLibModule,
+  file: Uint8Array,
+  { context }: PdfLib.PDFDocument,
+  password: string
+): Promise<boolean> {
+  const { PDFArray, PDFDocument, PDFHexString, PDFName, PDFNumber, PDFString } = pdfLib;
+  const factory = protectionOf.get(context);
+  if (!factory) return false; // the file had no protection
+  const { dict, encryptionKey, encryptMetadata } = factory;
+  const number = (key: string) => dict.lookup(PDFName.of(key), PDFNumber).asNumber();
+  const revision = number("R");
+  const flags = number("P");
+  const all = revision === 2 ? RESTRICTIONS_R2 : RESTRICTIONS;
+  if ((flags & all) === all) return false;
+
+  const bytes = (key: string) => dict.lookup(PDFName.of(key), PDFString, PDFHexString).asBytes();
+  const O = bytes("O");
+  const U = bytes("U");
+  const fileId = async () => {
+    // Lost with the tables that `removeOldFileTables` is about.
+    const { trailerInfo } = context.trailerInfo.ID
+      ? context
+      : (await PDFDocument.load(file, { ignoreEncryption: true })).context;
+    const id = context.lookup(trailerInfo.ID, PDFArray);
+    return id.lookup(0, PDFString, PDFHexString).asBytes();
+  };
+  const id = revision < 5 ? await fileId() : new Uint8Array();
+  const isOwner = (typed: Uint8Array) => {
+    if (revision >= 5) {
+      // With a user entry that nothing matches, only the owner password fits.
+      const noUser = new Uint8Array(32);
+      const parts = [O.slice(0, 32), O.slice(32, 40), O.slice(40, 48), U.slice(0, 48)];
+      const user = [noUser, U.slice(32, 40), U.slice(40, 48)];
+      return !!factory.createEncryptionKey20(
+        revision, typed, ...parts, ...user, bytes("OE"), bytes("UE"), bytes("Perms")
+      );
+    }
+    const keyLength = encryptionKey.length * 8;
+    const owner = O.slice(0, 32);
+    const user = factory.decodeUserPassword(typed, owner, revision, keyLength);
+    return !!factory.prepareKeyData(
+      id, user, owner, U.slice(0, 32), flags, revision, keyLength, encryptMetadata
+    );
+  };
+  // An empty password is never the owner's: without one, the user's is stored.
+  return !passwordForms(password)
+    .filter(Boolean)
+    .some((form) => {
+      if (revision === 6) return isOwner(new TextEncoder().encode(form));
+      const isBytes = [...form].every((c) => c <= "\xff");
+      return isBytes && isOwner(Uint8Array.from(form, (c) => c.charCodeAt(0)));
+    });
+}
+
 /**
- * Return an unprotected copy of a PDF. pdf.js must have opened it with
- * `password` before, so a failure here is never the user's mistake.
+ * Return an unprotected copy of a PDF, and whether its owner restricts what may
+ * be done with it. pdf.js must have opened it with `password` before, so a
+ * failure here is never the user's mistake.
  */
-export async function removePdfPassword(
+export async function unlockPdf(
   pdfLib: PdfLibModule,
   bytes: Uint8Array,
   password: string
-): Promise<Uint8Array> {
+): Promise<{ bytes: Uint8Array; isRestricted: boolean }> {
   keepDecryptedStringsIntact(pdfLib);
+  limitPdfLib(pdfLib);
   let doc: PdfLib.PDFDocument;
   try {
     doc = await tryPasswordForms(
@@ -246,8 +345,12 @@ export async function removePdfPassword(
     throw new Error(CANNOT_UNLOCK, { cause });
   }
   if (mixedProtection.has(doc.context)) throw new Error(CANNOT_UNLOCK);
+  const restricted = await isRestricted(pdfLib, bytes, doc, password);
   removeOldFileTables(pdfLib, doc.context);
-  return doc.save({ useObjectStreams: false });
+  return {
+    bytes: await doc.save({ useObjectStreams: false }),
+    isRestricted: restricted,
+  };
 }
 
 /** Encrypt every string in the document; pdf-lib does the streams on save. */
@@ -270,7 +373,7 @@ async function encryptStrings(
   let lastPause = performance.now();
   for (const [ref, root] of context.enumerateIndirectObjects()) {
     if (performance.now() - lastPause > 50) {
-      await new Promise((resolve) => setTimeout(resolve)); // keep the page alive
+      await nextTask(); // keep the page alive
       lastPause = performance.now();
     }
     // Readers need the encryption settings before they can decrypt anything.

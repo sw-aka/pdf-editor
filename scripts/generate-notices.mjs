@@ -4,7 +4,7 @@
  *
  *  - public/license.txt              copy of LICENSE
  *  - public/third-party-notices.txt  licence text of every runtime package,
- *    the bundled font, code included inside other packages, and pdf.js's
+ *    the bundled fonts, code included inside other packages, and pdf.js's
  *    vendored decoders and character maps
  *
  * Walks `package-lock.json` from `dependencies`. Optional packages are
@@ -68,9 +68,10 @@ for (const key of [...found].sort()) {
   sections.push([`${pkg.name} ${pkg.version} (${packages[key].license})`, text]);
 }
 
-const vendored = (await readdir(join(ROOT, "public"))).find((f) => f.startsWith("pdfjs-"));
+const vendored = `pdfjs-${JSON.parse(await readFile(join(ROOT, "src/lib/pdfjs-assets.json"), "utf8")).version}`;
 for (const [title, path] of [
   ["Geist and Geist Mono fonts (OFL-1.1)", "licenses/geist-font-OFL.txt"],
+  ["Arimo font (OFL-1.1)", "licenses/arimo-font-OFL.txt"],
   ["core-js, included in pdf.js and Next.js (MIT)", "licenses/core-js-MIT.txt"],
   ["Tailwind CSS base styles (MIT)", "node_modules/tailwindcss/LICENSE"],
   ["pdf.js character maps", `public/${vendored}/cmaps/LICENSE`],
