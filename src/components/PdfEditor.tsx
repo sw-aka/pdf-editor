@@ -3003,20 +3003,31 @@ export default function PdfEditor() {
         .join(" ")}
     >
       {showAdobeBanner && (
-        // In-flow bar (not fixed) so it pushes the rest of the page down
-        // instead of overlapping it. Negative margins break it out of the
-        // container's horizontal padding and top padding to hug the top edge.
+        // In the normal flow (not fixed), so it pushes the rest of the page
+        // down instead of covering it.
         <div
           data-testid="adobe-banner"
           role="region"
           aria-label="A message about Adobe and PDF"
-          className="-mt-8 -mx-4 sm:-mx-6 lg:-mx-8 flex items-center gap-3 border-b border-neutral-200 bg-neutral-100 px-4 sm:px-6 lg:px-8 py-2 text-sm text-neutral-600 dark:border-neutral-800 dark:bg-neutral-900 dark:text-neutral-400"
+          className="-mt-4 flex items-center gap-3 rounded-lg border border-blue-300 bg-blue-50 px-4 py-2.5 text-sm text-blue-900 dark:border-blue-800 dark:bg-blue-950 dark:text-blue-100"
         >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            className="h-4 w-4 shrink-0"
+            aria-hidden="true"
+          >
+            <circle cx="12" cy="12" r="9" />
+            <path d="M12 11v5M12 8v.01" />
+          </svg>
           <p className="flex-1">
-            <span className="font-medium text-neutral-900 dark:text-neutral-100">
-              By the way:
-            </span>{" "}
-            PDF is an open standard. Adobe doesn&apos;t own it.
+            <span className="font-semibold">By the way:</span> PDF is an open
+            standard. Adobe doesn&apos;t own it.
           </p>
           <button
             type="button"
@@ -3025,7 +3036,7 @@ export default function PdfEditor() {
               setShowAdobeBanner(false);
             }}
             aria-label="Dismiss banner"
-            className="relative shrink-0 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded p-1 hover:bg-neutral-200 hover:text-neutral-900 dark:hover:bg-neutral-800 dark:hover:text-neutral-100 transition-colors"
+            className="relative shrink-0 pointer-coarse:before:absolute pointer-coarse:before:-inset-2.5 rounded p-1 hover:bg-blue-100 dark:hover:bg-blue-900 transition-colors"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
